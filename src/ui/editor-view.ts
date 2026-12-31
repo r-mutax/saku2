@@ -1,6 +1,8 @@
 import { wouldExceedEncodedLimit } from "../core/document.ts";
 import type { LineEnding } from "../core/document.ts";
 import { toggleMarkdownWrap } from "../core/markdown-edit.ts";
+import { tokenize } from "../core/syntax/tokenizer.ts";
+import type { LanguagePack } from "../core/syntax/types.ts";
 import type { ScrollPosition, SelectionRange } from "../core/types.ts";
 
 export interface EditorViewCallbacks {
@@ -23,12 +25,20 @@ export interface EditorViewCallbacks {
 export class EditorView {
   readonly element: HTMLDivElement;
   private readonly gutter: HTMLDivElement;
+  private readonly editorStack: HTMLDivElement;
+  private readonly highlightPre: HTMLPreElement;
   private readonly textarea: HTMLTextAreaElement;
   private readonly callbacks: EditorViewCallbacks;
   private composing = false;
+  private disposed = false;
+  private pack: LanguagePack | null = null;
+  private highlightRafId: number | null = null;
+  private highlightVisible = false;
   private pendingExternalValue: string | null = null;
   private pendingEditKind: "paste" | "cut" | null = null;
   private lastKnownValue = "";
+  private lastHighlightedText: string | null = null;
+  private lastHighlightedPack: LanguagePack | null = null;
   private lastSelection: SelectionRange = { start: 0, end: 0 };
   private lastScroll: ScrollPosition = { top: 0, left: 0 };
   private lastRenderedLineCount = 0;
@@ -42,24 +52,35 @@ export class EditorView {
     this.gutter = document.createElement("div");
     this.gutter.className = "gutter";
 
+    this.editorStack = document.createElement("div");
+    this.editorStack.className = "editor-stack";
+
+    this.highlightPre = document.createElement("pre");
+    this.highlightPre.className = "editor-highlight";
+    this.highlightPre.setAttribute("aria-hidden", "true");
+
     this.textarea = document.createElement("textarea");
     this.textarea.className = "editor-textarea";
     this.textarea.spellcheck = false;
     this.textarea.autocomplete = "off";
 
-    this.element.append(this.gutter, this.textarea);
+    this.editorStack.append(this.highlightPre, this.textarea);
+    this.element.append(this.gutter, this.editorStack);
     this.bindEvents();
     this.renderGutter("", 1);
   }
 
   private bindEvents(): void {
     this.textarea.addEventListener("scroll", () => {
-      this.gutter.scrollTop = this.textarea.scrollTop;
+      this.syncOverlayScroll();
       this.lastScroll = { top: this.textarea.scrollTop, left: this.textarea.scrollLeft };
     });
 
     this.textarea.addEventListener("compositionstart", () => {
       this.composing = true;
+      // IME 変換中は予約済み rAF を破棄し、3 点ガード（背面非表示・前面文字色復元・再描画スキップ）に入る
+      this.cancelHighlightFrame();
+      this.setHighlightVisible(false);
     });
 
     this.textarea.addEventListener("compositionend", () => {
@@ -71,6 +92,8 @@ export class EditorView {
         return;
       }
       this.emitCommit("typing");
+      this.syncOverlayScroll();
+      this.scheduleHighlight(true);
     });
 
     this.textarea.addEventListener("keydown", (event) => {
@@ -151,6 +174,7 @@ export class EditorView {
         explicitKind ??
         (this.textarea.value.length < this.lastKnownValue.length ? "delete" : "typing");
       this.emitCommit(kind);
+      this.scheduleHighlight();
     });
 
     this.textarea.addEventListener("click", () => {
@@ -273,6 +297,119 @@ export class EditorView {
     this.lastSelection = { start: clampedStart, end: clampedEnd };
     this.lastScroll = { top: this.textarea.scrollTop, left: this.textarea.scrollLeft };
     this.updateCursorUi();
+    this.syncOverlayScroll();
+    this.scheduleHighlight();
+  }
+
+  setLanguagePack(pack: LanguagePack | null): void {
+    if (this.pack === pack) return;
+    this.pack = pack;
+    if (!pack) {
+      this.clearHighlight();
+      return;
+    }
+    this.scheduleHighlight(true);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelHighlightFrame();
+    this.clearHighlight();
+  }
+
+  private cancelHighlightFrame(): void {
+    if (this.highlightRafId !== null) {
+      window.cancelAnimationFrame(this.highlightRafId);
+      this.highlightRafId = null;
+    }
+  }
+
+  private syncOverlayScroll(): void {
+    const top = this.textarea.scrollTop;
+    const left = this.textarea.scrollLeft;
+    this.gutter.scrollTop = top;
+    this.highlightPre.scrollTop = top;
+    this.highlightPre.scrollLeft = left;
+  }
+
+  private setHighlightVisible(visible: boolean): void {
+    if (this.highlightVisible === visible) return;
+    this.highlightVisible = visible;
+    this.editorStack.classList.toggle("has-highlight", visible);
+  }
+
+  private clearHighlight(): void {
+    this.setHighlightVisible(false);
+    if (this.lastHighlightedText !== null || this.highlightPre.childNodes.length > 0) {
+      this.highlightPre.replaceChildren();
+    }
+    this.lastHighlightedText = null;
+    this.lastHighlightedPack = null;
+  }
+
+  private scheduleHighlight(force = false): void {
+    if (this.disposed || this.composing) return;
+    if (!this.pack) {
+      this.clearHighlight();
+      return;
+    }
+    if (
+      !force &&
+      this.lastHighlightedPack === this.pack &&
+      this.lastHighlightedText === this.textarea.value
+    ) {
+      this.setHighlightVisible(true);
+      this.syncOverlayScroll();
+      return;
+    }
+    if (this.highlightRafId !== null) return;
+    this.highlightRafId = window.requestAnimationFrame(() => {
+      this.highlightRafId = null;
+      this.renderHighlightNow(force);
+    });
+  }
+
+  private renderHighlightNow(force = false): void {
+    if (this.disposed || this.composing) return;
+    const pack = this.pack;
+    if (!pack) {
+      this.clearHighlight();
+      return;
+    }
+    const text = this.textarea.value;
+    if (!force && this.lastHighlightedPack === pack && this.lastHighlightedText === text) {
+      this.setHighlightVisible(true);
+      this.syncOverlayScroll();
+      return;
+    }
+    const res = tokenize(text, pack);
+    if (!res.ok) {
+      // 上限超過時は背面 <pre> を非表示かつ空にしてプレーン <textarea> へ完全復帰
+      this.clearHighlight();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < res.tokens.length; i++) {
+      const token = res.tokens[i];
+      const slice = text.slice(token.start, token.end);
+      if (token.kind === "plain") {
+        frag.appendChild(document.createTextNode(slice));
+      } else {
+        const span = document.createElement("span");
+        span.className = `syn-${token.kind}`;
+        span.textContent = slice;
+        frag.appendChild(span);
+      }
+    }
+    // 末尾が改行のとき <pre> のスクロール高さが <textarea> より 1 行短くなるのを補正
+    if (text.endsWith("\n")) {
+      frag.appendChild(document.createTextNode("\n"));
+    }
+    this.highlightPre.replaceChildren(frag);
+    this.lastHighlightedText = text;
+    this.lastHighlightedPack = pack;
+    this.setHighlightVisible(true);
+    this.syncOverlayScroll();
   }
 
   getValue(): string {

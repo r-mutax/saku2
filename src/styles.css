@@ -26,6 +26,13 @@
   --font-mono: "Cascadia Mono", "Consolas", "BIZ UDGothic", monospace;
   --code-size: 13px;
   --code-lh: 22px;
+  --syn-keyword: #a83c59;
+  --syn-type: #1f6b7a;
+  --syn-string: #2c6e49;
+  --syn-comment: #76808a;
+  --syn-number: #9c5218;
+  --syn-punct: #5c6570;
+  --syn-selection: rgba(194, 87, 114, 0.24);
 }
 
 [data-theme="dark"] {
@@ -52,6 +59,13 @@
   --term-muted: #7c8592;
   --term-border: #252a32;
   --titlebar: #20242b;
+  --syn-keyword: #e686a0;
+  --syn-type: #7ec8d9;
+  --syn-string: #88c999;
+  --syn-comment: #7c8592;
+  --syn-number: #e5b07c;
+  --syn-punct: #a2aab6;
+  --syn-selection: rgba(224, 123, 148, 0.28);
 }
 
 * {
@@ -431,9 +445,22 @@ body,
   font-weight: 700;
 }
 
-.editor-textarea {
+.editor-stack {
+  position: relative;
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.editor-textarea,
+.editor-highlight {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   border: none;
   outline: none;
   resize: none;
@@ -441,11 +468,74 @@ body,
   font-family: var(--font-mono);
   font-size: var(--code-size);
   line-height: var(--code-lh);
-  background: var(--bg);
-  color: var(--text);
+  font-variant-ligatures: none;
+  letter-spacing: 0;
+  word-spacing: 0;
   white-space: pre;
   overflow: auto;
+  scrollbar-gutter: stable;
   tab-size: 2;
+}
+
+.editor-highlight {
+  z-index: 0;
+  background: transparent;
+  color: var(--text);
+  pointer-events: none;
+  user-select: none;
+  visibility: hidden;
+  scrollbar-color: transparent transparent;
+}
+
+.editor-highlight::-webkit-scrollbar,
+.editor-highlight::-webkit-scrollbar-thumb,
+.editor-highlight::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.editor-stack.has-highlight .editor-highlight {
+  visibility: visible;
+}
+
+.editor-textarea {
+  z-index: 1;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--text);
+}
+
+.editor-stack.has-highlight .editor-textarea {
+  color: transparent;
+  caret-color: var(--text);
+}
+
+.editor-stack.has-highlight .editor-textarea::selection {
+  background: var(--syn-selection);
+  color: transparent;
+}
+
+.syn-keyword {
+  color: var(--syn-keyword);
+}
+
+.syn-type {
+  color: var(--syn-type);
+}
+
+.syn-string {
+  color: var(--syn-string);
+}
+
+.syn-comment {
+  color: var(--syn-comment);
+}
+
+.syn-number {
+  color: var(--syn-number);
+}
+
+.syn-punct {
+  color: var(--syn-punct);
 }
 
 .splitter {

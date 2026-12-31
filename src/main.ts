@@ -9,6 +9,11 @@ import {
 } from "./core/document.ts";
 import { FolderTreeModel } from "./core/folder-tree-model.ts";
 import type { TreeEntry } from "./core/folder-tree-model.ts";
+import {
+  getCachedLanguagePack,
+  loadLanguagePack,
+  resolvePackIdForFileName,
+} from "./core/syntax/registry.ts";
 import { formatTabTitle, TabManager } from "./core/tabs.ts";
 import { I18nStore } from "./i18n/i18n.ts";
 import type { MessageKey } from "./i18n/i18n.ts";
@@ -590,6 +595,7 @@ class Saku2App {
       history.markSaved();
       this.tabs.markSaved(tab.id);
       this.clearNotice();
+      this.attachLanguagePackForTab(tab.id, saved.display_name);
       this.renderChrome();
     } catch {
       this.showNotice("error.saveFailed");
@@ -896,11 +902,48 @@ class Saku2App {
     });
     view.applyValue(history.getText());
     this.paneViews.set(side, { tabId: tab.id, view });
+    this.attachLanguagePack(side, tab.id, tab.title, view);
     pane.appendChild(view.element);
     return pane;
   }
 
+  private attachLanguagePackForTab(tabId: string, fileName: string): void {
+    for (const [side, entry] of this.paneViews.entries()) {
+      if (entry.tabId === tabId) {
+        this.attachLanguagePack(side, tabId, fileName, entry.view);
+      }
+    }
+  }
+
+  private attachLanguagePack(
+    side: "left" | "right",
+    tabId: string,
+    fileName: string,
+    view: EditorView,
+  ): void {
+    const packId = resolvePackIdForFileName(fileName);
+    if (!packId) {
+      view.setLanguagePack(null);
+      return;
+    }
+    const cached = getCachedLanguagePack(packId);
+    if (cached) {
+      view.setLanguagePack(cached);
+      return;
+    }
+    view.setLanguagePack(null);
+    void loadLanguagePack(packId).then((pack) => {
+      if (!pack) return;
+      const current = this.paneViews.get(side);
+      if (!current || current.view !== view || current.tabId !== tabId) return;
+      view.setLanguagePack(pack);
+    });
+  }
+
   private renderPanes(): void {
+    for (const entry of this.paneViews.values()) {
+      entry.view.dispose();
+    }
     this.panesContainer.replaceChildren();
     this.paneViews.clear();
     const left = this.buildPane("left");
