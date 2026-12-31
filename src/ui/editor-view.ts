@@ -1,5 +1,6 @@
 import { wouldExceedEncodedLimit } from "../core/document.ts";
 import type { LineEnding } from "../core/document.ts";
+import { toggleMarkdownWrap } from "../core/markdown-edit.ts";
 import type { ScrollPosition, SelectionRange } from "../core/types.ts";
 
 export interface EditorViewCallbacks {
@@ -16,6 +17,7 @@ export interface EditorViewCallbacks {
   readonly onUndo: () => void;
   readonly onRedo: () => void;
   readonly getEncodeOptions: () => { readonly hasBom: boolean; readonly lineEnding: LineEnding };
+  readonly isMarkdownTab?: () => boolean;
 }
 
 export class EditorView {
@@ -88,6 +90,28 @@ export class EditorView {
         event.preventDefault();
         event.stopPropagation();
         this.callbacks.onRedo();
+      } else if ((key === "b" || key === "i") && !event.shiftKey && this.callbacks.isMarkdownTab?.()) {
+        event.preventDefault();
+        event.stopPropagation();
+        const marker = key === "b" ? "**" : "*";
+        const wrapped = toggleMarkdownWrap(
+          this.textarea.value,
+          this.textarea.selectionStart,
+          this.textarea.selectionEnd,
+          marker,
+        );
+        if (wouldExceedEncodedLimit(wrapped.text, this.callbacks.getEncodeOptions())) {
+          this.callbacks.onPasteRejected();
+          return;
+        }
+        this.snapshotState();
+        const prevScrollTop = this.textarea.scrollTop;
+        const prevScrollLeft = this.textarea.scrollLeft;
+        this.textarea.value = wrapped.text;
+        this.textarea.setSelectionRange(wrapped.selectionStart, wrapped.selectionEnd);
+        this.textarea.scrollTop = prevScrollTop;
+        this.textarea.scrollLeft = prevScrollLeft;
+        this.emitCommit("replace");
       }
     });
 

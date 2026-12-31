@@ -7,13 +7,17 @@ import {
   encodeUtf8Document,
   wouldExceedEncodedLimit,
 } from "./core/document.ts";
+import { FolderTreeModel } from "./core/folder-tree-model.ts";
+import type { TreeEntry } from "./core/folder-tree-model.ts";
 import { formatTabTitle, TabManager } from "./core/tabs.ts";
 import { I18nStore } from "./i18n/i18n.ts";
 import type { MessageKey } from "./i18n/i18n.ts";
 import { EditorView } from "./ui/editor-view.ts";
+import { FolderTreePanel } from "./ui/folder-tree.ts";
 import { HistoryPanel } from "./ui/history-panel.ts";
 import { renderMarkdownPreview } from "./ui/markdown-preview.ts";
 import { MenuBar } from "./ui/menu-bar.ts";
+import { SettingsDialog } from "./ui/settings-dialog.ts";
 import {
   loadLocaleSetting,
   loadThemeSetting,
@@ -30,6 +34,16 @@ interface OpenedFilePayload {
   readonly bytes: number[];
 }
 
+interface OpenedFolderPayload {
+  readonly root_id: string;
+  readonly display_name: string;
+}
+
+interface ListDirPayload {
+  readonly entries: TreeEntry[];
+  readonly truncated: boolean;
+}
+
 interface SavedHandlePayload {
   readonly file_id: string;
   readonly display_name: string;
@@ -41,6 +55,11 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function isMarkdownFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".md") || lower.endsWith(".markdown");
+}
+
 class Saku2App {
   private readonly root: HTMLElement;
   private readonly i18n: I18nStore;
@@ -48,6 +67,7 @@ class Saku2App {
   private readonly histories = new Map<string, BranchHistory>();
   private readonly degradedTabs = new Set<string>();
   private readonly paneViews = new Map<"left" | "right", { tabId: string; view: EditorView }>();
+  private readonly folderModel = new FolderTreeModel();
 
   private theme: ThemeMode;
   private split = false;
@@ -57,6 +77,8 @@ class Saku2App {
   private leftMode: PaneMode = "edit";
   private rightMode: PaneMode = "md";
   private activeSide: "left" | "right" = "left";
+  private treeOpen = false;
+  private treeLoadSeq = 0;
   private historyOpen = false;
   private terminalOpen = false;
   private mdSyncTimer: number | null = null;
@@ -68,13 +90,16 @@ class Saku2App {
   private readonly noticeBar: HTMLDivElement;
   private readonly noticeMsgEl: HTMLSpanElement;
   private readonly tabBar: HTMLDivElement;
+  private readonly folderTreePanel: FolderTreePanel;
   private readonly panesContainer: HTMLDivElement;
   private readonly historyPanel: HistoryPanel;
   private readonly terminalPanel: TerminalPanel;
+  private readonly settingsDialog: SettingsDialog;
   private readonly statusEncEl: HTMLSpanElement;
   private readonly statusEolEl: HTMLButtonElement;
   private readonly statusPosEl: HTMLSpanElement;
   private readonly statusLimitEl: HTMLSpanElement;
+  private readonly statusTreeBtn: HTMLButtonElement;
   private readonly statusHistoryBtn: HTMLButtonElement;
   private readonly statusTermBtn: HTMLButtonElement;
 
@@ -117,20 +142,21 @@ class Saku2App {
     winControls.append(minBtn, maxBtn, closeBtn);
     titlebar.append(titleBrand, dragArea, winControls);
 
-    // メニューバー
+    // メニューバー（v0.2: テーマ・言語は設定モーダルへ集約）
     this.menuBar = new MenuBar(this.i18n, {
       onNew: () => this.createNewTab(),
       onOpen: () => void this.openFileDialog(),
+      onOpenFolder: () => void this.openFolderDialog(),
       onSave: () => void this.saveActiveTab(),
       onSaveAs: () => void this.saveAsActiveTab(),
       onCloseTab: () => void this.closeActiveTab(),
       onUndo: () => this.performUndo(),
       onRedo: () => this.performRedo(),
       onToggleSplit: () => this.toggleSplit(),
-      onToggleTheme: () => this.toggleTheme(),
-      onToggleLocale: () => this.toggleLocale(),
+      onToggleFolderTree: () => this.toggleFolderTree(),
       onToggleHistory: () => this.toggleHistory(),
       onToggleTerminal: () => this.toggleTerminal(),
+      onOpenSettings: () => this.settingsDialog.toggle(this.theme),
     });
 
     // 通知バー
@@ -150,9 +176,21 @@ class Saku2App {
     this.tabBar.className = "tabbar";
     this.tabBar.setAttribute("role", "tablist");
 
-    // 作業領域
+    // 作業領域（左: 任意フォルダツリー / 中央: エディタ・分割 / 右: ブランチ履歴）
     const workspace = document.createElement("div");
     workspace.className = "workspace";
+
+    this.folderTreePanel = new FolderTreePanel(this.i18n, {
+      onToggleDir: (entry) => void this.toggleTreeDir(entry),
+      onOpenFile: (entry) => void this.openTreeFile(entry),
+      onRefresh: () => void this.refreshTreeRoot(),
+      onClose: () => {
+        this.treeOpen = false;
+        this.renderFolderTree();
+        this.renderChrome();
+      },
+    });
+
     this.panesContainer = document.createElement("div");
     this.panesContainer.className = "panes-container";
 
@@ -163,15 +201,22 @@ class Saku2App {
         this.renderChrome();
       },
     });
-    workspace.append(this.panesContainer, this.historyPanel.element);
+    workspace.append(this.folderTreePanel.element, this.panesContainer, this.historyPanel.element);
 
     // 埋め込みターミナル
     this.terminalPanel = new TerminalPanel(this.i18n, {
       onClose: () => {
         this.terminalOpen = false;
+        this.focusActiveEditor();
         this.renderChrome();
       },
       getActiveFileId: () => this.getActiveTab()?.fileId ?? null,
+    });
+
+    // 設定モーダル
+    this.settingsDialog = new SettingsDialog(this.i18n, {
+      onSetTheme: (theme) => this.setTheme(theme),
+      onToggleLocale: () => this.toggleLocale(),
     });
 
     // ステータスバー
@@ -186,11 +231,16 @@ class Saku2App {
     this.statusLimitEl = document.createElement("span");
     const statusSpacer = document.createElement("span");
     statusSpacer.className = "spacer";
+    this.statusTreeBtn = document.createElement("button");
+    this.statusTreeBtn.className = "status-btn hidden";
+    this.statusTreeBtn.addEventListener("click", () => this.toggleFolderTree());
     this.statusHistoryBtn = document.createElement("button");
     this.statusHistoryBtn.className = "status-btn";
+    this.statusHistoryBtn.title = "Ctrl+Shift+H";
     this.statusHistoryBtn.addEventListener("click", () => this.toggleHistory());
     this.statusTermBtn = document.createElement("button");
     this.statusTermBtn.className = "status-btn";
+    this.statusTermBtn.title = "Ctrl+J";
     this.statusTermBtn.addEventListener("click", () => this.toggleTerminal());
     statusbar.append(
       this.statusEncEl,
@@ -198,6 +248,7 @@ class Saku2App {
       this.statusPosEl,
       this.statusLimitEl,
       statusSpacer,
+      this.statusTreeBtn,
       this.statusHistoryBtn,
       this.statusTermBtn,
     );
@@ -210,12 +261,14 @@ class Saku2App {
       workspace,
       this.terminalPanel.element,
       statusbar,
+      this.settingsDialog.element,
     );
 
-    // 言語切替では EditorView を破棄せず Chrome ラベルのみ更新してキャレット/IME を守る
     this.i18n.subscribe(() => {
       this.terminalPanel.updateLabels();
       this.updatePaneHeaderLabels();
+      this.settingsDialog.render(this.theme);
+      this.renderFolderTree();
       this.renderChrome();
     });
 
@@ -224,9 +277,12 @@ class Saku2App {
       onOpen: () => void this.openFileDialog(),
       onSave: () => void this.saveActiveTab(),
       onSaveAs: () => void this.saveAsActiveTab(),
+      onCloseTab: () => void this.closeActiveTab(),
       onToggleHistory: () => this.toggleHistory(),
       onToggleTerminal: () => this.toggleTerminal(),
       onToggleSplit: () => this.toggleSplit(),
+      onToggleMarkdownMode: () => this.toggleActivePaneMode(),
+      onToggleSettings: () => this.settingsDialog.toggle(this.theme),
     });
 
     if (isTauriRuntime()) {
@@ -261,7 +317,11 @@ class Saku2App {
       window.clearTimeout(this.mdSyncTimer);
       this.mdSyncTimer = null;
     }
+    if (this.folderModel.rootId && isTauriRuntime()) {
+      void invoke("fs_close_folder", { rootId: this.folderModel.rootId });
+    }
     this.terminalPanel.dispose();
+    this.settingsDialog.dispose();
     this.menuBar.dispose();
     if (this.unlistenClose) {
       this.unlistenClose();
@@ -300,6 +360,11 @@ class Saku2App {
     return this.histories.get(tabId) ?? null;
   }
 
+  private focusActiveEditor(): void {
+    const entry = this.paneViews.get(this.activeSide) ?? this.paneViews.get("left");
+    entry?.view.focus();
+  }
+
   private createNewTab(): void {
     const res = this.tabs.openTab({
       title: this.i18n.t("tab.untitled"),
@@ -321,6 +386,51 @@ class Saku2App {
     this.renderAll();
   }
 
+  private async ingestOpenedFile(opened: OpenedFilePayload): Promise<void> {
+    const existing = this.tabs.getTabs().find((t) => t.fileId === opened.file_id);
+    if (existing) {
+      if (this.activeSide === "right" && this.split) this.rightTabId = existing.id;
+      else this.leftTabId = existing.id;
+      this.tabs.setActiveTab(existing.id);
+      this.renderAll();
+      return;
+    }
+
+    const decoded = decodeUtf8Document(new Uint8Array(opened.bytes));
+    if (!decoded.ok) {
+      await invoke("fs_close_handle", { fileId: opened.file_id });
+      if (decoded.reason === "too_large") this.showNotice("error.tooLarge");
+      else if (decoded.reason === "binary_nul") this.showNotice("error.binaryFile");
+      else this.showNotice("error.invalidUtf8");
+      return;
+    }
+    const res = this.tabs.openTab({
+      title: opened.display_name,
+      fileId: opened.file_id,
+      hasBom: decoded.document.hasBom,
+      lineEnding: decoded.document.lineEnding,
+    });
+    if (!res.ok) {
+      await invoke("fs_close_handle", { fileId: opened.file_id });
+      this.showNotice("error.maxTabs");
+      return;
+    }
+    this.histories.set(
+      res.tab.id,
+      new BranchHistory(decoded.document.text, undefined, Date.now()),
+    );
+    this.degradedTabs.delete(res.tab.id);
+    if (this.activeSide === "right" && this.split) {
+      this.rightTabId = res.tab.id;
+      this.rightMode = "edit";
+    } else {
+      this.leftTabId = res.tab.id;
+      this.leftMode = "edit";
+    }
+    this.clearNotice();
+    this.renderAll();
+  }
+
   private async openFileDialog(): Promise<void> {
     if (!isTauriRuntime()) {
       this.showNotice("error.openFailed");
@@ -329,50 +439,90 @@ class Saku2App {
     try {
       const opened = await invoke<OpenedFilePayload | null>("fs_open_dialog");
       if (!opened) return;
+      await this.ingestOpenedFile(opened);
+    } catch {
+      this.showNotice("error.openFailed");
+    }
+  }
 
-      // すでに開いている同一 file_id なら未保存編集を上書きせずフォーカスする
-      const existing = this.tabs.getTabs().find((t) => t.fileId === opened.file_id);
-      if (existing) {
-        if (this.activeSide === "right" && this.split) this.rightTabId = existing.id;
-        else this.leftTabId = existing.id;
-        this.tabs.setActiveTab(existing.id);
-        this.renderAll();
-        return;
+  private async openFolderDialog(): Promise<void> {
+    if (!isTauriRuntime()) {
+      this.showNotice("error.openFailed");
+      return;
+    }
+    try {
+      const folder = await invoke<OpenedFolderPayload | null>("fs_open_folder_dialog");
+      if (!folder) return;
+      if (this.folderModel.rootId && this.folderModel.rootId !== folder.root_id) {
+        void invoke("fs_close_folder", { rootId: this.folderModel.rootId });
       }
+      this.folderModel.setRoot(folder.root_id, folder.display_name);
+      this.treeOpen = true;
+      await this.loadDirectory(null);
+    } catch {
+      this.showNotice("error.openFailed");
+    }
+  }
 
-      const decoded = decodeUtf8Document(new Uint8Array(opened.bytes));
-      if (!decoded.ok) {
-        await invoke("fs_close_handle", { fileId: opened.file_id });
-        if (decoded.reason === "too_large") this.showNotice("error.tooLarge");
-        else if (decoded.reason === "binary_nul") this.showNotice("error.binaryFile");
-        else this.showNotice("error.invalidUtf8");
-        return;
-      }
-      const res = this.tabs.openTab({
-        title: opened.display_name,
-        fileId: opened.file_id,
-        hasBom: decoded.document.hasBom,
-        lineEnding: decoded.document.lineEnding,
+  private async loadDirectory(dirEntryId: string | null): Promise<void> {
+    const rootId = this.folderModel.rootId;
+    if (!rootId || !isTauriRuntime()) return;
+    const seq = ++this.treeLoadSeq;
+    this.folderModel.setLoading(dirEntryId, true);
+    this.renderFolderTree();
+    this.renderChrome();
+    try {
+      const res = await invoke<ListDirPayload>("fs_list_dir", {
+        rootId,
+        dirEntryId,
       });
-      if (!res.ok) {
-        await invoke("fs_close_handle", { fileId: opened.file_id });
-        this.showNotice("error.maxTabs");
+      if (seq !== this.treeLoadSeq || this.folderModel.rootId !== rootId) {
         return;
       }
-      this.histories.set(
-        res.tab.id,
-        new BranchHistory(decoded.document.text, undefined, Date.now()),
-      );
-      this.degradedTabs.delete(res.tab.id);
-      if (this.activeSide === "right" && this.split) {
-        this.rightTabId = res.tab.id;
-        this.rightMode = "edit";
-      } else {
-        this.leftTabId = res.tab.id;
-        this.leftMode = "edit";
+      this.folderModel.setDirectoryListing(dirEntryId, res.entries, res.truncated);
+    } catch {
+      if (seq !== this.treeLoadSeq || this.folderModel.rootId !== rootId) {
+        return;
       }
-      this.clearNotice();
-      this.renderAll();
+      this.folderModel.setLoading(dirEntryId, false);
+      if (dirEntryId === null) {
+        this.folderModel.setError(true);
+      } else {
+        this.showNotice("tree.error");
+      }
+    }
+    this.renderFolderTree();
+    this.renderChrome();
+  }
+
+  private async toggleTreeDir(entry: TreeEntry): Promise<void> {
+    if (this.folderModel.isExpanded(entry.entry_id)) {
+      this.folderModel.collapse(entry.entry_id);
+      this.renderFolderTree();
+      return;
+    }
+    if (this.folderModel.hasLoaded(entry.entry_id)) {
+      this.folderModel.expand(entry.entry_id);
+      this.renderFolderTree();
+      return;
+    }
+    await this.loadDirectory(entry.entry_id);
+  }
+
+  private async refreshTreeRoot(): Promise<void> {
+    if (!this.folderModel.rootId) return;
+    await this.loadDirectory(null);
+  }
+
+  private async openTreeFile(entry: TreeEntry): Promise<void> {
+    const rootId = this.folderModel.rootId;
+    if (!rootId || !isTauriRuntime()) return;
+    try {
+      const opened = await invoke<OpenedFilePayload>("fs_open_tree_file", {
+        rootId,
+        entryId: entry.entry_id,
+      });
+      await this.ingestOpenedFile(opened);
     } catch {
       this.showNotice("error.openFailed");
     }
@@ -554,23 +704,50 @@ class Saku2App {
       const tab = this.leftTabId
         ? this.tabs.getTabs().find((t) => t.id === this.leftTabId)
         : null;
-      this.rightMode = tab && tab.title.toLowerCase().endsWith(".md") ? "md" : "edit";
+      this.rightMode = tab && isMarkdownFileName(tab.title) ? "md" : "edit";
     } else {
       this.activeSide = "left";
     }
     this.renderAll();
   }
 
-  private toggleTheme(): void {
-    this.theme = this.theme === "light" ? "dark" : "light";
+  private toggleActivePaneMode(): void {
+    const side = this.split ? this.activeSide : "left";
+    if (side === "left") {
+      this.leftMode = this.leftMode === "edit" ? "md" : "edit";
+    } else {
+      this.rightMode = this.rightMode === "edit" ? "md" : "edit";
+    }
+    this.renderAll();
+    if ((side === "left" ? this.leftMode : this.rightMode) === "edit") {
+      this.focusActiveEditor();
+    }
+  }
+
+  private setTheme(theme: ThemeMode): void {
+    this.theme = theme;
     document.documentElement.dataset.theme = this.theme;
     saveThemeSetting(this.theme);
-    this.renderChrome();
+    this.settingsDialog.render(this.theme);
   }
 
   private toggleLocale(): void {
     const next = this.i18n.toggleLocale();
     saveLocaleSetting(next);
+  }
+
+  private toggleFolderTree(): void {
+    if (!this.folderModel.rootId) {
+      void this.openFolderDialog();
+      return;
+    }
+    this.treeOpen = !this.treeOpen;
+    this.renderFolderTree();
+    this.renderChrome();
+  }
+
+  private renderFolderTree(): void {
+    this.folderTreePanel.render(this.treeOpen, this.folderModel);
   }
 
   private toggleHistory(): void {
@@ -581,6 +758,9 @@ class Saku2App {
   private toggleTerminal(): void {
     this.terminalOpen = !this.terminalOpen;
     this.terminalPanel.setOpen(this.terminalOpen);
+    if (!this.terminalOpen) {
+      this.focusActiveEditor();
+    }
     this.renderChrome();
   }
 
@@ -646,6 +826,7 @@ class Saku2App {
     const editBtn = document.createElement("button");
     editBtn.dataset.role = "mode-edit";
     editBtn.textContent = this.i18n.t("pane.mode.edit");
+    editBtn.title = "Ctrl+Shift+M";
     editBtn.className = mode === "edit" ? "active" : "";
     editBtn.addEventListener("click", () => {
       if (side === "left") this.leftMode = "edit";
@@ -657,6 +838,7 @@ class Saku2App {
     const mdBtn = document.createElement("button");
     mdBtn.dataset.role = "mode-md";
     mdBtn.textContent = this.i18n.t("pane.mode.md");
+    mdBtn.title = "Ctrl+Shift+M";
     mdBtn.className = mode === "md" ? "active" : "";
     mdBtn.addEventListener("click", () => {
       if (side === "left") this.leftMode = "md";
@@ -710,6 +892,7 @@ class Saku2App {
       onUndo: () => this.performUndo(),
       onRedo: () => this.performRedo(),
       getEncodeOptions: () => ({ hasBom: tab.hasBom, lineEnding: tab.lineEnding }),
+      isMarkdownTab: () => isMarkdownFileName(tab.title),
     });
     view.applyValue(history.getText());
     this.paneViews.set(side, { tabId: tab.id, view });
@@ -785,7 +968,7 @@ class Saku2App {
   private renderChrome(): void {
     const tab = this.getActiveTab();
     this.titleFileEl.textContent = tab ? formatTabTitle(tab) : "";
-    this.menuBar.render({ split: this.split, theme: this.theme });
+    this.menuBar.render({ split: this.split });
     this.renderTabs();
 
     for (const side of ["left", "right"] as const) {
@@ -800,6 +983,12 @@ class Saku2App {
       ? this.i18n.t(tab.lineEnding === "CRLF" ? "status.crlf" : "status.lf")
       : "";
     this.statusLimitEl.textContent = this.i18n.t("status.limit");
+
+    const hasFolder = this.folderModel.rootId !== null;
+    this.statusTreeBtn.classList.toggle("hidden", !hasFolder);
+    this.statusTreeBtn.textContent = this.i18n.t("menu.view.folderTree");
+    this.statusTreeBtn.classList.toggle("on", hasFolder && this.treeOpen);
+
     this.statusHistoryBtn.textContent = this.i18n.t("menu.view.history");
     this.statusHistoryBtn.classList.toggle("on", this.historyOpen);
     this.statusTermBtn.textContent = this.i18n.t("menu.view.terminal");

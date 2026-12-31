@@ -9,7 +9,20 @@ use tauri::{State, Window};
 use tempfile::NamedTempFile;
 
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_TREE_DEPTH: usize = 8;
+pub const MAX_TREE_SCAN_ENTRIES: usize = 2_000;
+pub const MAX_TREE_RETURN_ENTRIES: usize = 500;
+pub const MAX_TREE_HANDLES_PER_ROOT: usize = 5_000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+const EXCLUDED_DIR_NAMES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    "__pycache__",
+];
 
 const RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -22,9 +35,19 @@ pub struct FsState {
 }
 
 #[derive(Default)]
+struct FolderRoot {
+    root_path: PathBuf,
+    next_entry_id: u64,
+    entries_by_id: HashMap<String, PathBuf>,
+    ids_by_path: HashMap<PathBuf, String>,
+}
+
+#[derive(Default)]
 struct FsHandleTable {
     next_id: u64,
     handles: HashMap<String, PathBuf>,
+    next_root_id: u64,
+    roots: HashMap<String, FolderRoot>,
 }
 
 impl FsState {
@@ -39,6 +62,120 @@ impl FsState {
         let id = format!("f{}", table.next_id);
         table.handles.insert(id.clone(), path);
         Ok(id)
+    }
+
+    pub fn register_root(&self, root_path: PathBuf) -> Result<String, String> {
+        let mut table = self.inner.lock().map_err(|_| "internal_lock_error".to_string())?;
+        table.next_root_id += 1;
+        let root_id = format!("r{}", table.next_root_id);
+        table.roots.insert(
+            root_id.clone(),
+            FolderRoot {
+                root_path,
+                ..FolderRoot::default()
+            },
+        );
+        Ok(root_id)
+    }
+
+    pub fn close_root(&self, root_id: &str) {
+        if let Ok(mut table) = self.inner.lock() {
+            table.roots.remove(root_id);
+        }
+    }
+
+    pub fn resolve_root_and_dir(
+        &self,
+        root_id: &str,
+        dir_entry_id: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let table = self.inner.lock().map_err(|_| "internal_lock_error".to_string())?;
+        let root = table
+            .roots
+            .get(root_id)
+            .ok_or_else(|| "unauthorized_root".to_string())?;
+        let dir = match dir_entry_id {
+            Some(eid) => root
+                .entries_by_id
+                .get(eid)
+                .cloned()
+                .ok_or_else(|| "unauthorized_entry".to_string())?,
+            None => root.root_path.clone(),
+        };
+        Ok((root.root_path.clone(), dir))
+    }
+
+    pub fn resolve_tree_file(&self, root_id: &str, entry_id: &str) -> Result<(PathBuf, PathBuf), String> {
+        let table = self.inner.lock().map_err(|_| "internal_lock_error".to_string())?;
+        let root = table
+            .roots
+            .get(root_id)
+            .ok_or_else(|| "unauthorized_root".to_string())?;
+        let file = root
+            .entries_by_id
+            .get(entry_id)
+            .cloned()
+            .ok_or_else(|| "unauthorized_entry".to_string())?;
+        Ok((root.root_path.clone(), file))
+    }
+
+    pub fn sync_dir_entries(
+        &self,
+        root_id: &str,
+        parent_dir: &Path,
+        discovered: Vec<(String, PathBuf, bool, bool)>,
+    ) -> Result<Vec<DirEntryInfo>, String> {
+        let mut table = self.inner.lock().map_err(|_| "internal_lock_error".to_string())?;
+        let root = table
+            .roots
+            .get_mut(root_id)
+            .ok_or_else(|| "unauthorized_root".to_string())?;
+
+        // 対象ディレクトリ直下の消滅済みエントリとその子孫をまとめて掃除
+        let keep_set: std::collections::HashSet<&PathBuf> =
+            discovered.iter().map(|(_, p, _, _)| p).collect();
+        let stale_direct: Vec<PathBuf> = root
+            .ids_by_path
+            .keys()
+            .filter(|p| p.parent() == Some(parent_dir) && !keep_set.contains(p))
+            .cloned()
+            .collect();
+        if !stale_direct.is_empty() {
+            let stale_all: Vec<PathBuf> = root
+                .ids_by_path
+                .keys()
+                .filter(|q| stale_direct.iter().any(|s| q.starts_with(s)))
+                .cloned()
+                .collect();
+            for stale in stale_all {
+                if let Some(id) = root.ids_by_path.remove(&stale) {
+                    root.entries_by_id.remove(&id);
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(discovered.len());
+        for (name, canon_path, is_dir, sensitive) in discovered {
+            let entry_id = if let Some(existing_id) = root.ids_by_path.get(&canon_path) {
+                existing_id.clone()
+            } else {
+                if root.entries_by_id.len() >= MAX_TREE_HANDLES_PER_ROOT {
+                    continue;
+                }
+                root.next_entry_id += 1;
+                let id = format!("e{}", root.next_entry_id);
+                root.ids_by_path.insert(canon_path.clone(), id.clone());
+                root.entries_by_id.insert(id.clone(), canon_path);
+                id
+            };
+            out.push(DirEntryInfo {
+                entry_id,
+                name,
+                kind: if is_dir { "dir".to_string() } else { "file".to_string() },
+                sensitive,
+            });
+        }
+        Ok(out)
     }
 
     pub fn resolve_handle(&self, file_id: &str) -> Result<PathBuf, String> {
@@ -79,6 +216,118 @@ pub struct OpenedFileInfo {
 pub struct SavedHandleInfo {
     pub file_id: String,
     pub display_name: String,
+}
+
+#[derive(Serialize)]
+pub struct OpenedFolderInfo {
+    pub root_id: String,
+    pub display_name: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DirEntryInfo {
+    pub entry_id: String,
+    pub name: String,
+    pub kind: String,
+    pub sensitive: bool,
+}
+
+#[derive(Serialize)]
+pub struct ListDirResult {
+    pub entries: Vec<DirEntryInfo>,
+    pub truncated: bool,
+}
+
+fn is_excluded_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    EXCLUDED_DIR_NAMES.contains(&lower.as_str())
+}
+
+fn ensure_within_root_and_depth(root: &Path, target: &Path) -> Result<usize, String> {
+    if !target.starts_with(root) {
+        return Err("path_outside_root".to_string());
+    }
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| "path_outside_root".to_string())?;
+    let depth = rel.components().count();
+    if depth > MAX_TREE_DEPTH {
+        return Err("max_depth_exceeded".to_string());
+    }
+    Ok(depth)
+}
+
+/// 1 階層のみ安全に列挙（再帰なし）。
+/// - リパースポイント / 予約名 / ADS / 除外ディレクトリ / 個別 `Err` をスキップ
+/// - 最大 `MAX_TREE_SCAN_ENTRIES` 件収集→ディレクトリ優先・大小文字非区別昇順ソート→最大 `MAX_TREE_RETURN_ENTRIES` 件返却
+pub fn scan_directory_level(
+    root: &Path,
+    dir: &Path,
+) -> Result<(Vec<(String, PathBuf, bool, bool)>, bool), String> {
+    let valid_root = validate_existing_directory(root)?;
+    let valid_dir = validate_existing_directory(dir)?;
+    let parent_depth = ensure_within_root_and_depth(&valid_root, &valid_dir)?;
+    if parent_depth >= MAX_TREE_DEPTH {
+        return Ok((Vec::new(), false));
+    }
+
+    let rd = fs::read_dir(&valid_dir).map_err(|_| "read_dir_failed".to_string())?;
+    let mut collected = Vec::<(String, PathBuf, bool, bool)>::new();
+    let mut truncated = false;
+
+    for entry_res in rd {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if collected.len() >= MAX_TREE_SCAN_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_reparse_meta(&meta) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty()
+            || name.contains(':')
+            || is_reserved_device_name(&name)
+            || (meta.is_dir() && is_excluded_dir_name(&name))
+        {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        let Ok(canon_raw) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let canon = strip_verbatim_prefix(&canon_raw);
+        if validate_path_syntax(&canon).is_err() {
+            continue;
+        }
+        if ensure_within_root_and_depth(&valid_root, &canon).is_err() {
+            continue;
+        }
+        let sensitive = !is_dir && is_sensitive_file_name(&name);
+        collected.push((name, canon, is_dir, sensitive));
+    }
+
+    collected.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    if collected.len() > MAX_TREE_RETURN_ENTRIES {
+        collected.truncate(MAX_TREE_RETURN_ENTRIES);
+        truncated = true;
+    }
+
+    Ok((collected, truncated))
 }
 
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -309,9 +558,15 @@ pub fn write_file_atomic(target: &Path, bytes: &[u8], max_bytes: u64) -> Result<
 }
 
 fn display_name_for(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "untitled".to_string())
+    if let Some(name) = path.file_name() {
+        return name.to_string_lossy().to_string();
+    }
+    let raw = path.to_string_lossy().to_string();
+    if raw.is_empty() {
+        "untitled".to_string()
+    } else {
+        raw
+    }
 }
 
 #[tauri::command]
@@ -392,6 +647,66 @@ pub fn fs_close_handle(file_id: String, state: State<'_, FsState>) {
     state.close_handle(&file_id);
 }
 
+#[tauri::command]
+pub async fn fs_open_folder_dialog(
+    window: Window,
+    state: State<'_, FsState>,
+) -> Result<Option<OpenedFolderInfo>, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+    let Some(handle) = picked else {
+        return Ok(None);
+    };
+    let valid_root = validate_existing_directory(handle.path())?;
+    let root_id = state.register_root(valid_root.clone())?;
+    Ok(Some(OpenedFolderInfo {
+        root_id,
+        display_name: display_name_for(&valid_root),
+    }))
+}
+
+#[tauri::command]
+pub fn fs_list_dir(
+    root_id: String,
+    dir_entry_id: Option<String>,
+    state: State<'_, FsState>,
+) -> Result<ListDirResult, String> {
+    let (root_path, dir_path) = state.resolve_root_and_dir(&root_id, dir_entry_id.as_deref())?;
+    let (discovered, mut truncated) = scan_directory_level(&root_path, &dir_path)?;
+    let discovered_len = discovered.len();
+    let entries = state.sync_dir_entries(&root_id, &dir_path, discovered)?;
+    if entries.len() < discovered_len {
+        truncated = true;
+    }
+    Ok(ListDirResult { entries, truncated })
+}
+
+#[tauri::command]
+pub fn fs_open_tree_file(
+    root_id: String,
+    entry_id: String,
+    state: State<'_, FsState>,
+) -> Result<OpenedFileInfo, String> {
+    let (root_path, target_path) = state.resolve_tree_file(&root_id, &entry_id)?;
+    let valid_root = validate_existing_directory(&root_path)?;
+    let valid_file = validate_existing_file(&target_path)?;
+    ensure_within_root_and_depth(&valid_root, &valid_file)?;
+    let bytes = read_file_bounded(&valid_file, MAX_FILE_BYTES)?;
+    let file_id = state.register_path(valid_file.clone())?;
+    Ok(OpenedFileInfo {
+        file_id,
+        display_name: display_name_for(&valid_file),
+        bytes,
+    })
+}
+
+#[tauri::command]
+pub fn fs_close_folder(root_id: String, state: State<'_, FsState>) {
+    state.close_root(&root_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +785,44 @@ mod tests {
             Err("too_large".to_string())
         );
         assert_eq!(read_file_bounded(&target, 10).expect("preserved"), b"world!");
+    }
+
+    #[test]
+    fn scans_directory_with_exclusions_sorting_sensitive_flag_and_depth_guard() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        fs::create_dir(root.join("node_modules")).expect("mkdir nm");
+        fs::create_dir(root.join(".git")).expect("mkdir git");
+        fs::create_dir(root.join("src")).expect("mkdir src");
+        fs::write(root.join("README.md"), b"hi").expect("write readme");
+        fs::write(root.join(".env.local"), b"k=v").expect("write env");
+
+        let (entries, truncated) = scan_directory_level(root, root).expect("scan");
+        assert!(!truncated);
+        let names: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+        assert_eq!(names, vec!["src", ".env.local", "README.md"]);
+        assert!(entries[0].2); // src is dir
+        assert!(entries[1].3); // .env.local is sensitive
+        assert!(!entries[2].3); // README.md is not sensitive
+
+        // ルート外のディレクトリは拒否
+        let other = tempfile::tempdir().expect("other");
+        assert_eq!(
+            ensure_within_root_and_depth(
+                &validate_existing_directory(root).unwrap(),
+                &validate_existing_directory(other.path()).unwrap()
+            ),
+            Err("path_outside_root".to_string())
+        );
+
+        // 深さ上限超過は拒否
+        let mut deep = root.to_path_buf();
+        for i in 0..=MAX_TREE_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        assert_eq!(
+            ensure_within_root_and_depth(root, &deep),
+            Err("max_depth_exceeded".to_string())
+        );
     }
 }

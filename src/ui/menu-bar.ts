@@ -1,19 +1,19 @@
 import type { I18nStore, MessageKey } from "../i18n/i18n.ts";
-import type { ThemeMode } from "./settings-store.ts";
 
 export interface MenuBarActions {
   readonly onNew: () => void;
   readonly onOpen: () => void;
+  readonly onOpenFolder: () => void;
   readonly onSave: () => void;
   readonly onSaveAs: () => void;
   readonly onCloseTab: () => void;
   readonly onUndo: () => void;
   readonly onRedo: () => void;
   readonly onToggleSplit: () => void;
-  readonly onToggleTheme: () => void;
-  readonly onToggleLocale: () => void;
+  readonly onToggleFolderTree: () => void;
   readonly onToggleHistory: () => void;
   readonly onToggleTerminal: () => void;
+  readonly onOpenSettings: () => void;
 }
 
 interface DropdownDef {
@@ -25,8 +25,7 @@ export class MenuBar {
   readonly element: HTMLDivElement;
   private readonly i18n: I18nStore;
   private readonly splitBtn: HTMLButtonElement;
-  private readonly themeBtn: HTMLButtonElement;
-  private readonly langBtn: HTMLButtonElement;
+  private readonly settingsBtn: HTMLButtonElement;
   private readonly onDocClick: () => void;
   private readonly onDocKeyDown: (e: KeyboardEvent) => void;
   private readonly dropdowns: Array<{
@@ -47,6 +46,7 @@ export class MenuBar {
         items: [
           { labelKey: "menu.file.new", action: actions.onNew },
           { labelKey: "menu.file.open", action: actions.onOpen },
+          { labelKey: "menu.file.openFolder", action: actions.onOpenFolder },
           { labelKey: "menu.file.save", action: actions.onSave },
           { labelKey: "menu.file.saveAs", action: actions.onSaveAs },
           { labelKey: "menu.file.closeTab", action: actions.onCloseTab },
@@ -62,8 +62,10 @@ export class MenuBar {
       {
         labelKey: "menu.view",
         items: [
+          { labelKey: "menu.view.folderTree", action: actions.onToggleFolderTree },
           { labelKey: "menu.view.history", action: actions.onToggleHistory },
           { labelKey: "menu.view.terminal", action: actions.onToggleTerminal },
+          { labelKey: "menu.view.settingsItem", action: actions.onOpenSettings },
         ],
       },
     ];
@@ -105,17 +107,15 @@ export class MenuBar {
 
     this.splitBtn = document.createElement("button");
     this.splitBtn.className = "mini-btn";
+    this.splitBtn.title = "Ctrl+\\";
     this.splitBtn.addEventListener("click", actions.onToggleSplit);
 
-    this.themeBtn = document.createElement("button");
-    this.themeBtn.className = "mini-btn";
-    this.themeBtn.addEventListener("click", actions.onToggleTheme);
+    this.settingsBtn = document.createElement("button");
+    this.settingsBtn.className = "mini-btn";
+    this.settingsBtn.title = "Ctrl+,";
+    this.settingsBtn.addEventListener("click", actions.onOpenSettings);
 
-    this.langBtn = document.createElement("button");
-    this.langBtn.className = "mini-btn";
-    this.langBtn.addEventListener("click", actions.onToggleLocale);
-
-    this.element.append(spacer, this.splitBtn, this.themeBtn, this.langBtn);
+    this.element.append(spacer, this.splitBtn, this.settingsBtn);
     this.onDocClick = () => this.closeAll();
     this.onDocKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") this.closeAll();
@@ -130,7 +130,7 @@ export class MenuBar {
     }
   }
 
-  render(options: { readonly split: boolean; readonly theme: ThemeMode }): void {
+  render(options: { readonly split: boolean }): void {
     for (const d of this.dropdowns) {
       d.trigger.textContent = this.i18n.t(d.def.labelKey);
       for (let i = 0; i < d.def.items.length; i++) {
@@ -141,10 +141,7 @@ export class MenuBar {
       options.split ? "menu.view.splitOn" : "menu.view.splitOff",
     );
     this.splitBtn.classList.toggle("on", options.split);
-    this.themeBtn.textContent = this.i18n.t(
-      options.theme === "light" ? "menu.view.themeDark" : "menu.view.themeLight",
-    );
-    this.langBtn.textContent = this.i18n.t("menu.lang.toggle");
+    this.settingsBtn.textContent = this.i18n.t("menu.view.settings");
   }
 
   dispose(): void {
