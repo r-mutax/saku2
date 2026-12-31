@@ -1,0 +1,25 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+src-tauri/target/
+*.exe
+*.pdb
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Secrets & local configs
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+id_rsa*
+credentials.*
+
+# Local-only planning & mockups (not published)
+consider/
+mockups/
+issues/

@@ -1,0 +1,269 @@
+import { wouldExceedEncodedLimit } from "../core/document.ts";
+import type { LineEnding } from "../core/document.ts";
+import type { ScrollPosition, SelectionRange } from "../core/types.ts";
+
+export interface EditorViewCallbacks {
+  readonly onCommit: (input: {
+    readonly newText: string;
+    readonly editKind: "typing" | "delete" | "paste" | "cut" | "replace";
+    readonly selectionBefore: SelectionRange;
+    readonly selectionAfter: SelectionRange;
+    readonly scrollBefore: ScrollPosition;
+    readonly scrollAfter: ScrollPosition;
+  }) => void;
+  readonly onCursorChange: (info: { readonly line: number; readonly col: number; readonly chars: number }) => void;
+  readonly onPasteRejected: () => void;
+  readonly onUndo: () => void;
+  readonly onRedo: () => void;
+  readonly getEncodeOptions: () => { readonly hasBom: boolean; readonly lineEnding: LineEnding };
+}
+
+export class EditorView {
+  readonly element: HTMLDivElement;
+  private readonly gutter: HTMLDivElement;
+  private readonly textarea: HTMLTextAreaElement;
+  private readonly callbacks: EditorViewCallbacks;
+  private composing = false;
+  private pendingExternalValue: string | null = null;
+  private pendingEditKind: "paste" | "cut" | null = null;
+  private lastKnownValue = "";
+  private lastSelection: SelectionRange = { start: 0, end: 0 };
+  private lastScroll: ScrollPosition = { top: 0, left: 0 };
+  private lastRenderedLineCount = 0;
+  private activeLine = -1;
+
+  constructor(callbacks: EditorViewCallbacks) {
+    this.callbacks = callbacks;
+    this.element = document.createElement("div");
+    this.element.className = "pane-body";
+
+    this.gutter = document.createElement("div");
+    this.gutter.className = "gutter";
+
+    this.textarea = document.createElement("textarea");
+    this.textarea.className = "editor-textarea";
+    this.textarea.spellcheck = false;
+    this.textarea.autocomplete = "off";
+
+    this.element.append(this.gutter, this.textarea);
+    this.bindEvents();
+    this.renderGutter("", 1);
+  }
+
+  private bindEvents(): void {
+    this.textarea.addEventListener("scroll", () => {
+      this.gutter.scrollTop = this.textarea.scrollTop;
+      this.lastScroll = { top: this.textarea.scrollTop, left: this.textarea.scrollLeft };
+    });
+
+    this.textarea.addEventListener("compositionstart", () => {
+      this.composing = true;
+    });
+
+    this.textarea.addEventListener("compositionend", () => {
+      this.composing = false;
+      if (this.pendingExternalValue !== null) {
+        const next = this.pendingExternalValue;
+        this.pendingExternalValue = null;
+        this.applyValue(next, this.lastSelection, this.lastScroll);
+        return;
+      }
+      this.emitCommit("typing");
+    });
+
+    this.textarea.addEventListener("keydown", (event) => {
+      if (event.isComposing || this.composing) return;
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "z" && event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.callbacks.onRedo();
+      } else if (key === "z") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.callbacks.onUndo();
+      } else if (key === "y") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.callbacks.onRedo();
+      }
+    });
+
+    this.textarea.addEventListener("paste", (event) => {
+      const pasted = event.clipboardData?.getData("text/plain") ?? "";
+      if (!pasted) return;
+      const start = this.textarea.selectionStart;
+      const end = this.textarea.selectionEnd;
+      const candidate =
+        this.textarea.value.slice(0, start) + pasted + this.textarea.value.slice(end);
+      if (wouldExceedEncodedLimit(candidate, this.callbacks.getEncodeOptions())) {
+        event.preventDefault();
+        this.callbacks.onPasteRejected();
+        return;
+      }
+      this.snapshotState();
+      this.pendingEditKind = "paste";
+      queueMicrotask(() => {
+        if (this.pendingEditKind === "paste") this.pendingEditKind = null;
+      });
+    });
+
+    this.textarea.addEventListener("cut", () => {
+      this.snapshotState();
+      this.pendingEditKind = "cut";
+      queueMicrotask(() => {
+        if (this.pendingEditKind === "cut") this.pendingEditKind = null;
+      });
+    });
+
+    this.textarea.addEventListener("input", () => {
+      this.updateCursorUi();
+      if (this.composing) return;
+      const explicitKind = this.pendingEditKind;
+      this.pendingEditKind = null;
+      const kind =
+        explicitKind ??
+        (this.textarea.value.length < this.lastKnownValue.length ? "delete" : "typing");
+      this.emitCommit(kind);
+    });
+
+    this.textarea.addEventListener("click", () => {
+      this.snapshotState();
+      this.updateCursorUi();
+    });
+    this.textarea.addEventListener("keyup", () => {
+      this.snapshotState();
+      this.updateCursorUi();
+    });
+    this.textarea.addEventListener("focus", () => {
+      this.updateCursorUi();
+    });
+  }
+
+  private snapshotState(): void {
+    this.lastSelection = {
+      start: this.textarea.selectionStart,
+      end: this.textarea.selectionEnd,
+    };
+    this.lastScroll = {
+      top: this.textarea.scrollTop,
+      left: this.textarea.scrollLeft,
+    };
+  }
+
+  private emitCommit(editKind: "typing" | "delete" | "paste" | "cut" | "replace"): void {
+    const newText = this.textarea.value;
+    if (newText === this.lastKnownValue) return;
+    const selectionAfter: SelectionRange = {
+      start: this.textarea.selectionStart,
+      end: this.textarea.selectionEnd,
+    };
+    const scrollAfter: ScrollPosition = {
+      top: this.textarea.scrollTop,
+      left: this.textarea.scrollLeft,
+    };
+    this.callbacks.onCommit({
+      newText,
+      editKind,
+      selectionBefore: this.lastSelection,
+      selectionAfter,
+      scrollBefore: this.lastScroll,
+      scrollAfter,
+    });
+    this.lastKnownValue = newText;
+    this.lastSelection = selectionAfter;
+    this.lastScroll = scrollAfter;
+    this.updateCursorUi();
+  }
+
+  private updateCursorUi(): void {
+    const val = this.textarea.value;
+    const pos = this.textarea.selectionStart;
+    let line = 1;
+    let lastNl = -1;
+    for (let i = 0; i < pos; i++) {
+      if (val.charCodeAt(i) === 10) {
+        line++;
+        lastNl = i;
+      }
+    }
+    const col = pos - lastNl;
+    this.renderGutter(val, line);
+    this.gutter.scrollTop = this.textarea.scrollTop;
+    this.callbacks.onCursorChange({ line, col, chars: val.length });
+  }
+
+  /**
+   * 差分で行番号ノードを増減し、巨大ファイル改行時の全再構築を防ぐ。
+   */
+  private renderGutter(text: string, activeLine: number): void {
+    let lineCount = 1;
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) === 10) lineCount++;
+    }
+    if (lineCount > this.lastRenderedLineCount) {
+      const frag = document.createDocumentFragment();
+      for (let i = this.lastRenderedLineCount + 1; i <= lineCount; i++) {
+        const row = document.createElement("div");
+        row.className = "gutter-line";
+        row.textContent = String(i);
+        frag.appendChild(row);
+      }
+      this.gutter.appendChild(frag);
+      this.lastRenderedLineCount = lineCount;
+    } else if (lineCount < this.lastRenderedLineCount) {
+      while (this.lastRenderedLineCount > lineCount && this.gutter.lastElementChild) {
+        this.gutter.lastElementChild.remove();
+        this.lastRenderedLineCount--;
+      }
+    }
+    if (this.activeLine !== activeLine) {
+      const prev = this.gutter.children[this.activeLine - 1];
+      if (prev) prev.classList.remove("active");
+      const next = this.gutter.children[activeLine - 1];
+      if (next) next.classList.add("active");
+      this.activeLine = activeLine;
+    }
+  }
+
+  applyValue(
+    text: string,
+    selection: SelectionRange = { start: 0, end: 0 },
+    scroll: ScrollPosition = { top: 0, left: 0 },
+  ): void {
+    if (this.composing) {
+      this.pendingExternalValue = text;
+      this.lastSelection = selection;
+      this.lastScroll = scroll;
+      return;
+    }
+    this.textarea.value = text;
+    this.lastKnownValue = text;
+    const clampedStart = Math.max(0, Math.min(text.length, selection.start));
+    const clampedEnd = Math.max(0, Math.min(text.length, selection.end));
+    this.textarea.setSelectionRange(clampedStart, clampedEnd);
+    this.textarea.scrollTop = scroll.top;
+    this.textarea.scrollLeft = scroll.left;
+    this.lastSelection = { start: clampedStart, end: clampedEnd };
+    this.lastScroll = { top: this.textarea.scrollTop, left: this.textarea.scrollLeft };
+    this.updateCursorUi();
+  }
+
+  getValue(): string {
+    return this.textarea.value;
+  }
+
+  getSelection(): SelectionRange {
+    return { start: this.textarea.selectionStart, end: this.textarea.selectionEnd };
+  }
+
+  getScroll(): ScrollPosition {
+    return { top: this.textarea.scrollTop, left: this.textarea.scrollLeft };
+  }
+
+  focus(): void {
+    this.textarea.focus();
+  }
+}
