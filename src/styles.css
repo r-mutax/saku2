@@ -512,9 +512,22 @@ body,
   caret-color: var(--text);
 }
 
+/* IME 変換中（空白表示 ON 時）: 前面テキストを表示し背面テキストを透明化して二重描画を防ぎつつ空白記号だけ見せる */
+.editor-stack.has-highlight.is-composing .editor-highlight {
+  color: transparent;
+}
+
+.editor-stack.has-highlight.is-composing .editor-textarea {
+  color: var(--text);
+}
+
 .editor-stack.has-highlight .editor-textarea::selection {
   background: var(--syn-selection);
   color: transparent;
+}
+
+.editor-stack.has-highlight.is-composing .editor-textarea::selection {
+  color: var(--text);
 }
 
 .syn-keyword {
@@ -542,12 +555,24 @@ body,
 }
 
 .syn-ws-sp,
+.syn-ws-zsp,
 .syn-ws-tab {
   position: relative;
 }
 
 .syn-ws-sp::before {
   content: "·";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  overflow: visible;
+  color: var(--syn-ws);
+  pointer-events: none;
+}
+
+.syn-ws-zsp::before {
+  content: "□";
   position: absolute;
   left: 0;
   top: 0;

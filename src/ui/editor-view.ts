@@ -85,13 +85,27 @@ export class EditorView {
 
     this.textarea.addEventListener("compositionstart", () => {
       this.composing = true;
-      // IME 変換中は予約済み rAF を破棄し、3 点ガード（背面非表示・前面文字色復元・再描画スキップ）に入る
       this.cancelHighlightFrame();
-      this.setHighlightVisible(false);
+      if (this.showWhitespace) {
+        // 空白可視化 ON 時は、背面テキストを透明化したまま空白/全角スペース/タブ記号のみ同期表示する
+        this.editorStack.classList.add("is-composing");
+        this.scheduleHighlight(true);
+      } else {
+        // OFF 時は従来どおり 3 点ガード（背面非表示・前面文字色復元・再描画スキップ）
+        this.editorStack.classList.remove("is-composing");
+        this.setHighlightVisible(false);
+      }
+    });
+
+    this.textarea.addEventListener("compositionupdate", () => {
+      if (this.composing && this.showWhitespace) {
+        this.scheduleHighlight();
+      }
     });
 
     this.textarea.addEventListener("compositionend", () => {
       this.composing = false;
+      this.editorStack.classList.remove("is-composing");
       if (this.pendingExternalValue !== null) {
         const next = this.pendingExternalValue;
         this.pendingExternalValue = null;
@@ -200,7 +214,10 @@ export class EditorView {
 
     this.textarea.addEventListener("input", () => {
       this.updateCursorUi();
-      if (this.composing) return;
+      if (this.composing) {
+        if (this.showWhitespace) this.scheduleHighlight();
+        return;
+      }
       const explicitKind = this.pendingEditKind;
       this.pendingEditKind = null;
       const kind =
@@ -412,7 +429,7 @@ export class EditorView {
     let plainStart = 0;
     for (let i = 0; i < slice.length; i++) {
       const ch = slice.charCodeAt(i);
-      if (ch !== 32 && ch !== 9) continue;
+      if (ch !== 32 && ch !== 9 && ch !== 0x3000) continue;
       if (i > plainStart) {
         parent.appendChild(document.createTextNode(slice.slice(plainStart, i)));
       }
@@ -424,6 +441,9 @@ export class EditorView {
       if (ch === 32) {
         span.className = "syn-ws-sp";
         span.textContent = " ";
+      } else if (ch === 0x3000) {
+        span.className = "syn-ws-zsp";
+        span.textContent = "\u3000";
       } else {
         span.className = "syn-ws-tab";
         span.textContent = "\t";
@@ -452,14 +472,16 @@ export class EditorView {
   }
 
   private scheduleHighlight(force = false): void {
-    if (this.disposed || this.composing) return;
+    if (this.disposed) return;
+    if (this.composing && !this.showWhitespace) return;
     if (!this.pack && !this.showWhitespace) {
       this.clearHighlight();
       return;
     }
+    const effectivePack = this.composing ? null : this.pack;
     if (
       !force &&
-      this.lastHighlightedPack === this.pack &&
+      this.lastHighlightedPack === effectivePack &&
       this.lastHighlightedWhitespace === this.showWhitespace &&
       this.lastHighlightedText === this.textarea.value
     ) {
@@ -475,8 +497,10 @@ export class EditorView {
   }
 
   private renderHighlightNow(force = false): void {
-    if (this.disposed || this.composing) return;
-    const pack = this.pack;
+    if (this.disposed) return;
+    if (this.composing && !this.showWhitespace) return;
+    // IME 変換中は構文トークナイズをスキップし、空白・全角スペース・タブ記号のみ軽量描画する
+    const pack = this.composing ? null : this.pack;
     if (!pack && !this.showWhitespace) {
       this.clearHighlight();
       return;
