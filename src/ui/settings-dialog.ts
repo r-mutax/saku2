@@ -1,9 +1,14 @@
 import type { I18nStore } from "../i18n/i18n.ts";
-import type { ThemeMode } from "./settings-store.ts";
+import {
+  FONT_FAMILY_OPTIONS,
+  FONT_SIZE_OPTIONS,
+} from "./settings-store.ts";
+import type { EditorSettings, FontFamilyId, ThemeMode } from "./settings-store.ts";
 
 export interface SettingsDialogCallbacks {
   readonly onSetTheme: (theme: ThemeMode) => void;
   readonly onToggleLocale: () => void;
+  readonly onUpdateEditorSettings: (patch: Partial<EditorSettings>) => void;
 }
 
 const SHORTCUT_ROWS: ReadonlyArray<readonly [string, string, string]> = [
@@ -11,6 +16,7 @@ const SHORTCUT_ROWS: ReadonlyArray<readonly [string, string, string]> = [
   ["Ctrl+O", "ファイルを開く", "Open file"],
   ["Ctrl+S / Ctrl+Shift+S", "保存 / 名前を付けて保存", "Save / Save as"],
   ["Ctrl+W", "タブを閉じる", "Close tab"],
+  ["Tab / Shift+Tab", "インデント / 逆インデント", "Indent / Outdent"],
   ["Ctrl+Z / Ctrl+Y", "元に戻す / やり直し", "Undo / Redo"],
   ["Ctrl+Shift+H", "ブランチ履歴パネル", "Branch history panel"],
   ["Ctrl+J", "ターミナル開閉", "Toggle terminal"],
@@ -28,6 +34,19 @@ export class SettingsDialog {
   private readonly darkBtn: HTMLButtonElement;
   private readonly langLabelEl: HTMLDivElement;
   private readonly langBtn: HTMLButtonElement;
+  private readonly tabWidthLabelEl: HTMLDivElement;
+  private readonly tabWidth2Btn: HTMLButtonElement;
+  private readonly tabWidth4Btn: HTMLButtonElement;
+  private readonly tabModeLabelEl: HTMLDivElement;
+  private readonly tabModeTabBtn: HTMLButtonElement;
+  private readonly tabModeSpacesBtn: HTMLButtonElement;
+  private readonly whitespaceLabelEl: HTMLDivElement;
+  private readonly whitespaceOffBtn: HTMLButtonElement;
+  private readonly whitespaceOnBtn: HTMLButtonElement;
+  private readonly fontSizeLabelEl: HTMLDivElement;
+  private readonly fontSizeSelect: HTMLSelectElement;
+  private readonly fontFamilyLabelEl: HTMLDivElement;
+  private readonly fontFamilySelect: HTMLSelectElement;
   private readonly shortcutsLabelEl: HTMLDivElement;
   private readonly shortcutsListEl: HTMLDivElement;
   private readonly closeBtn: HTMLButtonElement;
@@ -35,6 +54,13 @@ export class SettingsDialog {
   private readonly onKeyDown: (e: KeyboardEvent) => void;
   private open = false;
   private currentTheme: ThemeMode = "light";
+  private currentEditorSettings: EditorSettings = {
+    tabWidth: 2,
+    insertSpaces: false,
+    showWhitespace: false,
+    fontSize: 13,
+    fontFamily: "cascadia",
+  };
 
   constructor(i18n: I18nStore, callbacks: SettingsDialogCallbacks) {
     this.i18n = i18n;
@@ -82,6 +108,100 @@ export class SettingsDialog {
     this.langBtn.addEventListener("click", () => callbacks.onToggleLocale());
     langRow.append(this.langLabelEl, this.langBtn);
 
+    // タブ幅（2 / 4）
+    const tabWidthRow = document.createElement("div");
+    tabWidthRow.className = "settings-row";
+    this.tabWidthLabelEl = document.createElement("div");
+    this.tabWidthLabelEl.className = "settings-label";
+    const tabWidthBtns = document.createElement("div");
+    tabWidthBtns.className = "seg";
+    this.tabWidth2Btn = document.createElement("button");
+    this.tabWidth2Btn.textContent = "2";
+    this.tabWidth2Btn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ tabWidth: 2 }),
+    );
+    this.tabWidth4Btn = document.createElement("button");
+    this.tabWidth4Btn.textContent = "4";
+    this.tabWidth4Btn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ tabWidth: 4 }),
+    );
+    tabWidthBtns.append(this.tabWidth2Btn, this.tabWidth4Btn);
+    tabWidthRow.append(this.tabWidthLabelEl, tabWidthBtns);
+
+    // Tab キー入力（タブ / スペース）
+    const tabModeRow = document.createElement("div");
+    tabModeRow.className = "settings-row";
+    this.tabModeLabelEl = document.createElement("div");
+    this.tabModeLabelEl.className = "settings-label";
+    const tabModeBtns = document.createElement("div");
+    tabModeBtns.className = "seg";
+    this.tabModeTabBtn = document.createElement("button");
+    this.tabModeTabBtn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ insertSpaces: false }),
+    );
+    this.tabModeSpacesBtn = document.createElement("button");
+    this.tabModeSpacesBtn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ insertSpaces: true }),
+    );
+    tabModeBtns.append(this.tabModeTabBtn, this.tabModeSpacesBtn);
+    tabModeRow.append(this.tabModeLabelEl, tabModeBtns);
+
+    // スペース・タブ可視化（OFF / ON）
+    const whitespaceRow = document.createElement("div");
+    whitespaceRow.className = "settings-row";
+    this.whitespaceLabelEl = document.createElement("div");
+    this.whitespaceLabelEl.className = "settings-label";
+    const whitespaceBtns = document.createElement("div");
+    whitespaceBtns.className = "seg";
+    this.whitespaceOffBtn = document.createElement("button");
+    this.whitespaceOffBtn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ showWhitespace: false }),
+    );
+    this.whitespaceOnBtn = document.createElement("button");
+    this.whitespaceOnBtn.addEventListener("click", () =>
+      callbacks.onUpdateEditorSettings({ showWhitespace: true }),
+    );
+    whitespaceBtns.append(this.whitespaceOffBtn, this.whitespaceOnBtn);
+    whitespaceRow.append(this.whitespaceLabelEl, whitespaceBtns);
+
+    // 文字サイズ
+    const fontSizeRow = document.createElement("div");
+    fontSizeRow.className = "settings-row";
+    this.fontSizeLabelEl = document.createElement("div");
+    this.fontSizeLabelEl.className = "settings-label";
+    this.fontSizeSelect = document.createElement("select");
+    this.fontSizeSelect.className = "settings-select";
+    for (const size of FONT_SIZE_OPTIONS) {
+      const opt = document.createElement("option");
+      opt.value = String(size);
+      opt.textContent = `${size} px`;
+      this.fontSizeSelect.appendChild(opt);
+    }
+    this.fontSizeSelect.addEventListener("change", () => {
+      callbacks.onUpdateEditorSettings({ fontSize: Number(this.fontSizeSelect.value) });
+    });
+    fontSizeRow.append(this.fontSizeLabelEl, this.fontSizeSelect);
+
+    // フォント
+    const fontFamilyRow = document.createElement("div");
+    fontFamilyRow.className = "settings-row";
+    this.fontFamilyLabelEl = document.createElement("div");
+    this.fontFamilyLabelEl.className = "settings-label";
+    this.fontFamilySelect = document.createElement("select");
+    this.fontFamilySelect.className = "settings-select";
+    for (const option of FONT_FAMILY_OPTIONS) {
+      const opt = document.createElement("option");
+      opt.value = option.id;
+      opt.textContent = option.label;
+      this.fontFamilySelect.appendChild(opt);
+    }
+    this.fontFamilySelect.addEventListener("change", () => {
+      callbacks.onUpdateEditorSettings({
+        fontFamily: this.fontFamilySelect.value as FontFamilyId,
+      });
+    });
+    fontFamilyRow.append(this.fontFamilyLabelEl, this.fontFamilySelect);
+
     // ショートカット一覧（読み取り専用）
     const scSection = document.createElement("div");
     scSection.className = "settings-section";
@@ -91,7 +211,16 @@ export class SettingsDialog {
     this.shortcutsListEl.className = "shortcut-list";
     scSection.append(this.shortcutsLabelEl, this.shortcutsListEl);
 
-    body.append(themeRow, langRow, scSection);
+    body.append(
+      themeRow,
+      langRow,
+      tabWidthRow,
+      tabModeRow,
+      whitespaceRow,
+      fontSizeRow,
+      fontFamilyRow,
+      scSection,
+    );
     card.append(head, body);
     this.element.appendChild(card);
 
@@ -112,11 +241,12 @@ export class SettingsDialog {
     return this.open;
   }
 
-  show(theme: ThemeMode): void {
+  show(theme: ThemeMode, editorSettings: EditorSettings): void {
     this.currentTheme = theme;
+    this.currentEditorSettings = editorSettings;
     this.open = true;
     this.element.classList.remove("hidden");
-    this.render(theme);
+    this.render(theme, editorSettings);
   }
 
   hide(): void {
@@ -124,13 +254,17 @@ export class SettingsDialog {
     this.element.classList.add("hidden");
   }
 
-  toggle(theme: ThemeMode): void {
+  toggle(theme: ThemeMode, editorSettings: EditorSettings): void {
     if (this.open) this.hide();
-    else this.show(theme);
+    else this.show(theme, editorSettings);
   }
 
-  render(theme: ThemeMode = this.currentTheme): void {
+  render(
+    theme: ThemeMode = this.currentTheme,
+    editorSettings: EditorSettings = this.currentEditorSettings,
+  ): void {
     this.currentTheme = theme;
+    this.currentEditorSettings = editorSettings;
     const isJa = this.i18n.getLocale() === "ja";
     this.titleEl.textContent = this.i18n.t("settings.title");
     this.closeBtn.setAttribute("aria-label", this.i18n.t("settings.close"));
@@ -141,6 +275,28 @@ export class SettingsDialog {
     this.darkBtn.classList.toggle("active", theme === "dark");
     this.langLabelEl.textContent = this.i18n.t("settings.language");
     this.langBtn.textContent = isJa ? "日本語 → English" : "English → 日本語";
+
+    this.tabWidthLabelEl.textContent = this.i18n.t("settings.tabWidth");
+    this.tabWidth2Btn.classList.toggle("active", editorSettings.tabWidth === 2);
+    this.tabWidth4Btn.classList.toggle("active", editorSettings.tabWidth === 4);
+
+    this.tabModeLabelEl.textContent = this.i18n.t("settings.tabMode");
+    this.tabModeTabBtn.textContent = this.i18n.t("settings.tabModeTab");
+    this.tabModeSpacesBtn.textContent = this.i18n.t("settings.tabModeSpaces");
+    this.tabModeTabBtn.classList.toggle("active", !editorSettings.insertSpaces);
+    this.tabModeSpacesBtn.classList.toggle("active", editorSettings.insertSpaces);
+
+    this.whitespaceLabelEl.textContent = this.i18n.t("settings.whitespace");
+    this.whitespaceOffBtn.textContent = this.i18n.t("settings.off");
+    this.whitespaceOnBtn.textContent = this.i18n.t("settings.on");
+    this.whitespaceOffBtn.classList.toggle("active", !editorSettings.showWhitespace);
+    this.whitespaceOnBtn.classList.toggle("active", editorSettings.showWhitespace);
+
+    this.fontSizeLabelEl.textContent = this.i18n.t("settings.fontSize");
+    this.fontSizeSelect.value = String(editorSettings.fontSize);
+    this.fontFamilyLabelEl.textContent = this.i18n.t("settings.fontFamily");
+    this.fontFamilySelect.value = editorSettings.fontFamily;
+
     this.shortcutsLabelEl.textContent = this.i18n.t("settings.shortcuts");
 
     this.shortcutsListEl.replaceChildren();

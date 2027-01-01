@@ -26,12 +26,14 @@
   --font-mono: "Cascadia Mono", "Consolas", "BIZ UDGothic", monospace;
   --code-size: 13px;
   --code-lh: 22px;
+  --code-tab-size: 2;
   --syn-keyword: #a83c59;
   --syn-type: #1f6b7a;
   --syn-string: #2c6e49;
   --syn-comment: #76808a;
   --syn-number: #9c5218;
   --syn-punct: #5c6570;
+  --syn-ws: rgba(101, 109, 118, 0.45);
   --syn-selection: rgba(194, 87, 114, 0.24);
 }
 
@@ -65,6 +67,7 @@
   --syn-comment: #7c8592;
   --syn-number: #e5b07c;
   --syn-punct: #a2aab6;
+  --syn-ws: rgba(143, 152, 166, 0.45);
   --syn-selection: rgba(224, 123, 148, 0.28);
 }
 
@@ -474,7 +477,7 @@ body,
   white-space: pre;
   overflow: auto;
   scrollbar-gutter: stable;
-  tab-size: 2;
+  tab-size: var(--code-tab-size);
 }
 
 .editor-highlight {
@@ -536,6 +539,33 @@ body,
 
 .syn-punct {
   color: var(--syn-punct);
+}
+
+.syn-ws-sp,
+.syn-ws-tab {
+  position: relative;
+}
+
+.syn-ws-sp::before {
+  content: "·";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  overflow: visible;
+  color: var(--syn-ws);
+  pointer-events: none;
+}
+
+.syn-ws-tab::before {
+  content: "→";
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  overflow: visible;
+  color: var(--syn-ws);
+  pointer-events: none;
 }
 
 .splitter {
@@ -1082,6 +1112,17 @@ body,
 .settings-label {
   font-size: 12px;
   font-weight: 600;
+}
+
+.settings-select {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 3px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .shortcut-list {

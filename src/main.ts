@@ -24,12 +24,16 @@ import { renderMarkdownPreview } from "./ui/markdown-preview.ts";
 import { MenuBar } from "./ui/menu-bar.ts";
 import { SettingsDialog } from "./ui/settings-dialog.ts";
 import {
+  computeLineHeightPx,
+  getFontFamilyCss,
+  loadEditorSettings,
   loadLocaleSetting,
   loadThemeSetting,
+  saveEditorSettings,
   saveLocaleSetting,
   saveThemeSetting,
 } from "./ui/settings-store.ts";
-import type { ThemeMode } from "./ui/settings-store.ts";
+import type { EditorSettings, ThemeMode } from "./ui/settings-store.ts";
 import { attachShortcuts } from "./ui/shortcuts.ts";
 import { TerminalPanel } from "./ui/terminal-panel.ts";
 
@@ -75,6 +79,7 @@ class Saku2App {
   private readonly folderModel = new FolderTreeModel();
 
   private theme: ThemeMode;
+  private editorSettings: EditorSettings;
   private split = false;
   private splitRatio = 52;
   private leftTabId: string | null = null;
@@ -112,7 +117,9 @@ class Saku2App {
     this.root = root;
     this.i18n = new I18nStore(loadLocaleSetting());
     this.theme = loadThemeSetting();
+    this.editorSettings = loadEditorSettings();
     document.documentElement.dataset.theme = this.theme;
+    this.applyEditorCssVars();
 
     // 広々ドラッグ可能タイトルバー（案 A1）
     const titlebar = document.createElement("header");
@@ -161,7 +168,7 @@ class Saku2App {
       onToggleFolderTree: () => this.toggleFolderTree(),
       onToggleHistory: () => this.toggleHistory(),
       onToggleTerminal: () => this.toggleTerminal(),
-      onOpenSettings: () => this.settingsDialog.toggle(this.theme),
+      onOpenSettings: () => this.settingsDialog.toggle(this.theme, this.editorSettings),
     });
 
     // 通知バー
@@ -222,6 +229,7 @@ class Saku2App {
     this.settingsDialog = new SettingsDialog(this.i18n, {
       onSetTheme: (theme) => this.setTheme(theme),
       onToggleLocale: () => this.toggleLocale(),
+      onUpdateEditorSettings: (patch) => this.updateEditorSettings(patch),
     });
 
     // ステータスバー
@@ -272,7 +280,7 @@ class Saku2App {
     this.i18n.subscribe(() => {
       this.terminalPanel.updateLabels();
       this.updatePaneHeaderLabels();
-      this.settingsDialog.render(this.theme);
+      this.settingsDialog.render(this.theme, this.editorSettings);
       this.renderFolderTree();
       this.renderChrome();
     });
@@ -287,7 +295,7 @@ class Saku2App {
       onToggleTerminal: () => this.toggleTerminal(),
       onToggleSplit: () => this.toggleSplit(),
       onToggleMarkdownMode: () => this.toggleActivePaneMode(),
-      onToggleSettings: () => this.settingsDialog.toggle(this.theme),
+      onToggleSettings: () => this.settingsDialog.toggle(this.theme, this.editorSettings),
     });
 
     if (isTauriRuntime()) {
@@ -734,7 +742,31 @@ class Saku2App {
     this.theme = theme;
     document.documentElement.dataset.theme = this.theme;
     saveThemeSetting(this.theme);
-    this.settingsDialog.render(this.theme);
+    this.settingsDialog.render(this.theme, this.editorSettings);
+  }
+
+  private applyEditorCssVars(): void {
+    const style = document.documentElement.style;
+    style.setProperty("--code-size", `${this.editorSettings.fontSize}px`);
+    style.setProperty("--code-lh", `${computeLineHeightPx(this.editorSettings.fontSize)}px`);
+    style.setProperty("--font-mono", getFontFamilyCss(this.editorSettings.fontFamily));
+    style.setProperty("--code-tab-size", String(this.editorSettings.tabWidth));
+  }
+
+  private updateEditorSettings(patch: Partial<EditorSettings>): void {
+    this.editorSettings = saveEditorSettings({
+      ...this.editorSettings,
+      ...patch,
+    });
+    this.applyEditorCssVars();
+    for (const entry of this.paneViews.values()) {
+      entry.view.setEditorOptions({
+        tabWidth: this.editorSettings.tabWidth,
+        insertSpaces: this.editorSettings.insertSpaces,
+        showWhitespace: this.editorSettings.showWhitespace,
+      });
+    }
+    this.settingsDialog.render(this.theme, this.editorSettings);
   }
 
   private toggleLocale(): void {
@@ -899,6 +931,11 @@ class Saku2App {
       onRedo: () => this.performRedo(),
       getEncodeOptions: () => ({ hasBom: tab.hasBom, lineEnding: tab.lineEnding }),
       isMarkdownTab: () => isMarkdownFileName(tab.title),
+    });
+    view.setEditorOptions({
+      tabWidth: this.editorSettings.tabWidth,
+      insertSpaces: this.editorSettings.insertSpaces,
+      showWhitespace: this.editorSettings.showWhitespace,
     });
     view.applyValue(history.getText());
     this.paneViews.set(side, { tabId: tab.id, view });

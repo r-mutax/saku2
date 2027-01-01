@@ -1,7 +1,10 @@
 import { wouldExceedEncodedLimit } from "../core/document.ts";
 import type { LineEnding } from "../core/document.ts";
+import { applyIndent, applyOutdent } from "../core/editor-indent.ts";
+import type { TabWidth } from "../core/editor-indent.ts";
 import { toggleMarkdownWrap } from "../core/markdown-edit.ts";
 import { tokenize } from "../core/syntax/tokenizer.ts";
+import { MAX_LINE_CHARS, MAX_TOKENS, SYNTAX_MAX_BYTES } from "../core/syntax/types.ts";
 import type { LanguagePack } from "../core/syntax/types.ts";
 import type { ScrollPosition, SelectionRange } from "../core/types.ts";
 
@@ -32,6 +35,9 @@ export class EditorView {
   private composing = false;
   private disposed = false;
   private pack: LanguagePack | null = null;
+  private tabWidth: TabWidth = 2;
+  private insertSpaces = false;
+  private showWhitespace = false;
   private highlightRafId: number | null = null;
   private highlightVisible = false;
   private pendingExternalValue: string | null = null;
@@ -39,6 +45,7 @@ export class EditorView {
   private lastKnownValue = "";
   private lastHighlightedText: string | null = null;
   private lastHighlightedPack: LanguagePack | null = null;
+  private lastHighlightedWhitespace = false;
   private lastSelection: SelectionRange = { start: 0, end: 0 };
   private lastScroll: ScrollPosition = { top: 0, left: 0 };
   private lastRenderedLineCount = 0;
@@ -99,6 +106,32 @@ export class EditorView {
     this.textarea.addEventListener("keydown", (event) => {
       if (event.isComposing || this.composing) return;
       const mod = event.ctrlKey || event.metaKey;
+      if (event.key === "Tab" && !mod && !event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        const selection: SelectionRange = {
+          start: this.textarea.selectionStart,
+          end: this.textarea.selectionEnd,
+        };
+        const result = event.shiftKey
+          ? applyOutdent(this.textarea.value, selection, this.tabWidth)
+          : applyIndent(this.textarea.value, selection, this.tabWidth, this.insertSpaces);
+        if (result.text === this.textarea.value) return;
+        if (wouldExceedEncodedLimit(result.text, this.callbacks.getEncodeOptions())) {
+          this.callbacks.onPasteRejected();
+          return;
+        }
+        this.snapshotState();
+        const prevScrollTop = this.textarea.scrollTop;
+        const prevScrollLeft = this.textarea.scrollLeft;
+        this.textarea.value = result.text;
+        this.textarea.setSelectionRange(result.selection.start, result.selection.end);
+        this.textarea.scrollTop = prevScrollTop;
+        this.textarea.scrollLeft = prevScrollLeft;
+        this.emitCommit("replace");
+        this.scheduleHighlight();
+        return;
+      }
       if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "z" && event.shiftKey) {
@@ -304,11 +337,30 @@ export class EditorView {
   setLanguagePack(pack: LanguagePack | null): void {
     if (this.pack === pack) return;
     this.pack = pack;
-    if (!pack) {
+    if (!pack && !this.showWhitespace) {
       this.clearHighlight();
       return;
     }
     this.scheduleHighlight(true);
+  }
+
+  setEditorOptions(options: {
+    readonly tabWidth: TabWidth;
+    readonly insertSpaces: boolean;
+    readonly showWhitespace: boolean;
+  }): void {
+    const wsChanged = this.showWhitespace !== options.showWhitespace;
+    this.tabWidth = options.tabWidth;
+    this.insertSpaces = options.insertSpaces;
+    this.showWhitespace = options.showWhitespace;
+    if (wsChanged) {
+      if (!this.pack && !this.showWhitespace) {
+        this.clearHighlight();
+      } else {
+        this.scheduleHighlight(true);
+      }
+    }
+    this.syncOverlayScroll();
   }
 
   dispose(): void {
@@ -345,17 +397,70 @@ export class EditorView {
     }
     this.lastHighlightedText = null;
     this.lastHighlightedPack = null;
+    this.lastHighlightedWhitespace = false;
+  }
+
+  private appendTextWithWhitespace(
+    parent: DocumentFragment | HTMLElement,
+    slice: string,
+    budget: { remaining: number },
+  ): boolean {
+    if (!this.showWhitespace) {
+      parent.appendChild(document.createTextNode(slice));
+      return true;
+    }
+    let plainStart = 0;
+    for (let i = 0; i < slice.length; i++) {
+      const ch = slice.charCodeAt(i);
+      if (ch !== 32 && ch !== 9) continue;
+      if (i > plainStart) {
+        parent.appendChild(document.createTextNode(slice.slice(plainStart, i)));
+      }
+      if (budget.remaining <= 0) {
+        return false;
+      }
+      budget.remaining--;
+      const span = document.createElement("span");
+      if (ch === 32) {
+        span.className = "syn-ws-sp";
+        span.textContent = " ";
+      } else {
+        span.className = "syn-ws-tab";
+        span.textContent = "\t";
+      }
+      parent.appendChild(span);
+      plainStart = i + 1;
+    }
+    if (plainStart < slice.length) {
+      parent.appendChild(document.createTextNode(slice.slice(plainStart)));
+    }
+    return true;
+  }
+
+  private exceedsPlainOverlayLimits(text: string): boolean {
+    if (text.length > SYNTAX_MAX_BYTES) return true;
+    let lineLen = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charCodeAt(i);
+      if (ch === 10 || ch === 13) {
+        lineLen = 0;
+      } else if (++lineLen > MAX_LINE_CHARS) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private scheduleHighlight(force = false): void {
     if (this.disposed || this.composing) return;
-    if (!this.pack) {
+    if (!this.pack && !this.showWhitespace) {
       this.clearHighlight();
       return;
     }
     if (
       !force &&
       this.lastHighlightedPack === this.pack &&
+      this.lastHighlightedWhitespace === this.showWhitespace &&
       this.lastHighlightedText === this.textarea.value
     ) {
       this.setHighlightVisible(true);
@@ -372,33 +477,57 @@ export class EditorView {
   private renderHighlightNow(force = false): void {
     if (this.disposed || this.composing) return;
     const pack = this.pack;
-    if (!pack) {
+    if (!pack && !this.showWhitespace) {
       this.clearHighlight();
       return;
     }
     const text = this.textarea.value;
-    if (!force && this.lastHighlightedPack === pack && this.lastHighlightedText === text) {
+    if (
+      !force &&
+      this.lastHighlightedPack === pack &&
+      this.lastHighlightedWhitespace === this.showWhitespace &&
+      this.lastHighlightedText === text
+    ) {
       this.setHighlightVisible(true);
       this.syncOverlayScroll();
       return;
     }
-    const res = tokenize(text, pack);
-    if (!res.ok) {
-      // 上限超過時は背面 <pre> を非表示かつ空にしてプレーン <textarea> へ完全復帰
-      this.clearHighlight();
-      return;
-    }
     const frag = document.createDocumentFragment();
-    for (let i = 0; i < res.tokens.length; i++) {
-      const token = res.tokens[i];
-      const slice = text.slice(token.start, token.end);
-      if (token.kind === "plain") {
-        frag.appendChild(document.createTextNode(slice));
-      } else {
-        const span = document.createElement("span");
-        span.className = `syn-${token.kind}`;
-        span.textContent = slice;
-        frag.appendChild(span);
+    const budget = { remaining: MAX_TOKENS };
+
+    if (pack) {
+      const res = tokenize(text, pack);
+      if (!res.ok) {
+        // 上限超過時は背面 <pre> を非表示かつ空にしてプレーン <textarea> へ完全復帰
+        this.clearHighlight();
+        return;
+      }
+      for (let i = 0; i < res.tokens.length; i++) {
+        const token = res.tokens[i];
+        const slice = text.slice(token.start, token.end);
+        if (token.kind === "plain") {
+          if (!this.appendTextWithWhitespace(frag, slice, budget)) {
+            this.clearHighlight();
+            return;
+          }
+        } else {
+          const span = document.createElement("span");
+          span.className = `syn-${token.kind}`;
+          if (!this.appendTextWithWhitespace(span, slice, budget)) {
+            this.clearHighlight();
+            return;
+          }
+          frag.appendChild(span);
+        }
+      }
+    } else {
+      if (this.exceedsPlainOverlayLimits(text)) {
+        this.clearHighlight();
+        return;
+      }
+      if (!this.appendTextWithWhitespace(frag, text, budget)) {
+        this.clearHighlight();
+        return;
       }
     }
     // 末尾が改行のとき <pre> のスクロール高さが <textarea> より 1 行短くなるのを補正
@@ -408,6 +537,7 @@ export class EditorView {
     this.highlightPre.replaceChildren(frag);
     this.lastHighlightedText = text;
     this.lastHighlightedPack = pack;
+    this.lastHighlightedWhitespace = this.showWhitespace;
     this.setHighlightVisible(true);
     this.syncOverlayScroll();
   }
