@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 開発者ガイド (docs/development.md)
+    url: https://github.com/r-mutax/saku2/blob/main/docs/development.md
+    about: ビルド手順・コーディング規約・テスト方法の確認
+  - name: コントリビュートガイド (CONTRIBUTING.md)
+    url: https://github.com/r-mutax/saku2/blob/main/CONTRIBUTING.md
+    about: Issue 起票・PR 提出のガイドライン

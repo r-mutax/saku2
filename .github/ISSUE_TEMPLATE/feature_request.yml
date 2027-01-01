@@ -1,0 +1,43 @@
+name: 機能提案 (Feature Request)
+description: 新機能・改善アイデアを提案する
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ご提案ありがとうございます。Saku² は「軽量・安全・シンプル」を重視しています。**秘密情報は絶対に貼らないでください。**
+  - type: textarea
+    id: problem
+    attributes:
+      label: 解決したい課題
+      description: 今の動作で困っていること・不便な点を書いてください。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 提案内容（最小案）
+      description: どのような機能・振る舞いがあるとよいか書いてください。
+    validations:
+      required: true
+  - type: textarea
+    id: non-goals
+    attributes:
+      label: 割り切ってよいこと / 代替案（任意）
+      description: 今回は不要な範囲や、別の回避策があれば書いてください。
+    validations:
+      required: false
+  - type: input
+    id: related
+    attributes:
+      label: 関連 Issue（任意）
+      placeholder: "#10"
+    validations:
+      required: false
+  - type: checkboxes
+    id: security-check
+    attributes:
+      label: 投稿前確認
+      options:
+        - label: 本文に秘密情報・`.env` の中身・不要な個人パスが含まれていないことを確認しました
+          required: true

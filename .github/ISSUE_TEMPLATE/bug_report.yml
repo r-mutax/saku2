@@ -1,0 +1,50 @@
+name: バグ報告 (Bug Report)
+description: 不具合・表示崩れ・IME 入力問題などを報告する
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ご報告ありがとうございます。**秘密情報（`.env`、トークン、パスワード、個人の機密ファイル内容）は絶対に貼らないでください。**
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要
+      description: 何が起きたかを簡潔に書いてください。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      description: 問題が再現する手順を箇条書きで書いてください。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待する動作 / 実際の動作
+      placeholder: |
+        - 期待: ...
+        - 実際: ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 動作環境
+      description: OS・Saku² バージョン・日本語 IME の種類など
+      placeholder: "Windows 11 / Saku² commit abc1234 / Microsoft IME"
+    validations:
+      required: false
+  - type: checkboxes
+    id: security-check
+    attributes:
+      label: 投稿前確認
+      options:
+        - label: 本文に秘密情報・`.env` の中身・不要な個人パスが含まれていないことを確認しました
+          required: true

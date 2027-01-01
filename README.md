@@ -55,6 +55,7 @@ Windows 11 向けの軽量テキストエディタです。
 
 - [開発者ガイド（docs/development.md）](./docs/development.md)
 - [ソフトウェア設計書（docs/architecture.md）](./docs/architecture.md)
+- [コントリビュートガイド（CONTRIBUTING.md）](./CONTRIBUTING.md)
 
 ## ライセンス
 
