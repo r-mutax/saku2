@@ -125,3 +125,42 @@ export function applyOutdent(
   const nextEnd = Math.max(nextStart, end - totalRemoved);
   return { text: out, selection: { start: nextStart, end: nextEnd } };
 }
+
+/**
+ * Enter 押下時の自動インデントを純粋関数で計算する。
+ * 前行先頭の半角スペース/タブを継承し、カーソル直前（末尾空白を除く）が `{` の場合は 1 段追加する。
+ */
+export function applyAutoIndentEnter(
+  text: string,
+  selection: SelectionRange,
+  tabWidth: TabWidth,
+  insertSpaces: boolean,
+): IndentResult {
+  const start = Math.max(0, Math.min(text.length, selection.start));
+  const end = Math.max(start, Math.min(text.length, selection.end));
+  const lineStart = findLineStart(text, start);
+
+  let indentEnd = lineStart;
+  while (indentEnd < start) {
+    const ch = text.charCodeAt(indentEnd);
+    if (ch !== 32 && ch !== 9) break;
+    indentEnd++;
+  }
+  let indent = text.slice(lineStart, indentEnd);
+
+  // カーソル直前の非空白文字が '{' なら 1 段深くする
+  let prev = start - 1;
+  while (prev >= lineStart) {
+    const ch = text.charCodeAt(prev);
+    if (ch !== 32 && ch !== 9) break;
+    prev--;
+  }
+  if (prev >= lineStart && text.charCodeAt(prev) === 123) {
+    indent += makeIndentUnit(tabWidth, insertSpaces);
+  }
+
+  const inserted = "\n" + indent;
+  const nextText = text.slice(0, start) + inserted + text.slice(end);
+  const nextPos = start + inserted.length;
+  return { text: nextText, selection: { start: nextPos, end: nextPos } };
+}

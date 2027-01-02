@@ -9,6 +9,10 @@ export interface MenuBarActions {
   readonly onCloseTab: () => void;
   readonly onUndo: () => void;
   readonly onRedo: () => void;
+  readonly onFind: () => void;
+  readonly onReplace: () => void;
+  readonly onGoToLine: () => void;
+  readonly onTrimTrailing: () => void;
   readonly onToggleSplit: () => void;
   readonly onToggleFolderTree: () => void;
   readonly onToggleHistory: () => void;
@@ -57,6 +61,10 @@ export class MenuBar {
         items: [
           { labelKey: "menu.edit.undo", action: actions.onUndo },
           { labelKey: "menu.edit.redo", action: actions.onRedo },
+          { labelKey: "menu.edit.find", action: actions.onFind },
+          { labelKey: "menu.edit.replace", action: actions.onReplace },
+          { labelKey: "menu.edit.goToLine", action: actions.onGoToLine },
+          { labelKey: "menu.edit.trimTrailing", action: actions.onTrimTrailing },
         ],
       },
       {

@@ -7,6 +7,18 @@ import {
   encodeUtf8Document,
   wouldExceedEncodedLimit,
 } from "./core/document.ts";
+import {
+  getLineStartOffset,
+  trimTrailingWhitespace,
+} from "./core/editor-lines.ts";
+import {
+  findMatches,
+  findNextMatch,
+  findPrevMatch,
+  replaceAll,
+  replaceSingle,
+} from "./core/find-replace.ts";
+import type { FindMatch } from "./core/find-replace.ts";
 import { FolderTreeModel } from "./core/folder-tree-model.ts";
 import type { TreeEntry } from "./core/folder-tree-model.ts";
 import {
@@ -18,6 +30,8 @@ import { formatTabTitle, TabManager } from "./core/tabs.ts";
 import { I18nStore } from "./i18n/i18n.ts";
 import type { MessageKey } from "./i18n/i18n.ts";
 import { EditorView } from "./ui/editor-view.ts";
+import { FindBar } from "./ui/find-bar.ts";
+import type { FindBarMode } from "./ui/find-bar.ts";
 import { FolderTreePanel } from "./ui/folder-tree.ts";
 import { HistoryPanel } from "./ui/history-panel.ts";
 import { renderMarkdownPreview } from "./ui/markdown-preview.ts";
@@ -94,12 +108,16 @@ class Saku2App {
   private mdSyncTimer: number | null = null;
   private exitConfirmed = false;
   private unlistenClose: (() => void) | null = null;
+  private findMatches: readonly FindMatch[] = [];
+  private findTruncated = false;
+  private findActiveIndex = -1;
 
   private readonly titleFileEl: HTMLSpanElement;
   private readonly menuBar: MenuBar;
   private readonly noticeBar: HTMLDivElement;
   private readonly noticeMsgEl: HTMLSpanElement;
   private readonly tabBar: HTMLDivElement;
+  private readonly findBar: FindBar;
   private readonly folderTreePanel: FolderTreePanel;
   private readonly panesContainer: HTMLDivElement;
   private readonly historyPanel: HistoryPanel;
@@ -164,6 +182,10 @@ class Saku2App {
       onCloseTab: () => void this.closeActiveTab(),
       onUndo: () => this.performUndo(),
       onRedo: () => this.performRedo(),
+      onFind: () => this.openFindBar("find"),
+      onReplace: () => this.openFindBar("replace"),
+      onGoToLine: () => this.performGoToLine(),
+      onTrimTrailing: () => this.performTrimTrailing(),
       onToggleSplit: () => this.toggleSplit(),
       onToggleFolderTree: () => this.toggleFolderTree(),
       onToggleHistory: () => this.toggleHistory(),
@@ -187,6 +209,20 @@ class Saku2App {
     this.tabBar = document.createElement("div");
     this.tabBar.className = "tabbar";
     this.tabBar.setAttribute("role", "tablist");
+
+    // 検索・置換バー
+    this.findBar = new FindBar(this.i18n, {
+      onQueryChange: () => this.refreshFindMatches(true, false),
+      onNext: () => this.navigateFind("next"),
+      onPrev: () => this.navigateFind("prev"),
+      onReplaceOne: (replacement) => this.performReplaceOne(replacement),
+      onReplaceAll: (replacement) => this.performReplaceAll(replacement),
+      onClose: () => {
+        this.findBar.hide();
+        this.clearFindHighlights();
+        this.focusActiveEditor();
+      },
+    });
 
     // 作業領域（左: 任意フォルダツリー / 中央: エディタ・分割 / 右: ブランチ履歴）
     const workspace = document.createElement("div");
@@ -271,6 +307,7 @@ class Saku2App {
       this.menuBar.element,
       this.noticeBar,
       this.tabBar,
+      this.findBar.element,
       workspace,
       this.terminalPanel.element,
       statusbar,
@@ -279,6 +316,7 @@ class Saku2App {
 
     this.i18n.subscribe(() => {
       this.terminalPanel.updateLabels();
+      this.findBar.updateLabels();
       this.updatePaneHeaderLabels();
       this.settingsDialog.render(this.theme, this.editorSettings);
       this.renderFolderTree();
@@ -291,6 +329,9 @@ class Saku2App {
       onSave: () => void this.saveActiveTab(),
       onSaveAs: () => void this.saveAsActiveTab(),
       onCloseTab: () => void this.closeActiveTab(),
+      onFind: () => this.openFindBar("find"),
+      onReplace: () => this.openFindBar("replace"),
+      onGoToLine: () => this.performGoToLine(),
       onToggleHistory: () => this.toggleHistory(),
       onToggleTerminal: () => this.toggleTerminal(),
       onToggleSplit: () => this.toggleSplit(),
@@ -376,6 +417,124 @@ class Saku2App {
   private focusActiveEditor(): void {
     const entry = this.paneViews.get(this.activeSide) ?? this.paneViews.get("left");
     entry?.view.focus();
+  }
+
+  private getActiveEditorView(): EditorView | null {
+    return (this.paneViews.get(this.activeSide) ?? this.paneViews.get("left"))?.view ?? null;
+  }
+
+  private openFindBar(mode: FindBarMode): void {
+    const view = this.getActiveEditorView();
+    let initialQuery: string | undefined;
+    if (view) {
+      const sel = view.getSelection();
+      if (sel.end > sel.start) {
+        const selected = view.getValue().slice(sel.start, sel.end);
+        if (!selected.includes("\n") && selected.length <= 200) {
+          initialQuery = selected;
+        }
+      }
+    }
+    this.findBar.show(mode, initialQuery);
+    this.refreshFindMatches(true, false);
+  }
+
+  private clearFindHighlights(): void {
+    this.findMatches = [];
+    this.findTruncated = false;
+    this.findActiveIndex = -1;
+    for (const entry of this.paneViews.values()) {
+      entry.view.setFindHighlights([], -1);
+    }
+  }
+
+  private refreshFindMatches(resetToCursor: boolean, jump: boolean): void {
+    const view = this.getActiveEditorView();
+    const query = this.findBar.getQuery();
+    if (!view || !this.findBar.isOpen() || query.length === 0) {
+      this.clearFindHighlights();
+      this.findBar.setMatchStatus(-1, 0, false);
+      return;
+    }
+    const text = view.getValue();
+    const res = findMatches(text, query, this.findBar.getOptions());
+    this.findMatches = res.matches;
+    this.findTruncated = res.truncated;
+    if (res.matches.length === 0) {
+      this.findActiveIndex = -1;
+    } else if (resetToCursor) {
+      const sel = view.getSelection();
+      this.findActiveIndex = findNextMatch(res.matches, sel.start, true);
+    } else {
+      this.findActiveIndex = Math.max(0, Math.min(res.matches.length - 1, this.findActiveIndex));
+    }
+    this.findBar.setMatchStatus(this.findActiveIndex, res.matches.length, res.truncated);
+    view.setFindHighlights(this.findMatches, this.findActiveIndex);
+    if (jump && this.findActiveIndex >= 0) {
+      const target = res.matches[this.findActiveIndex];
+      view.selectRangeAndScroll(target);
+    }
+  }
+
+  private navigateFind(dir: "next" | "prev"): void {
+    const view = this.getActiveEditorView();
+    if (!view) return;
+    if (this.findMatches.length === 0) {
+      this.refreshFindMatches(true, true);
+      return;
+    }
+    const sel = view.getSelection();
+    this.findActiveIndex =
+      dir === "next"
+        ? findNextMatch(this.findMatches, sel.start, false)
+        : findPrevMatch(this.findMatches, sel.start);
+    this.findBar.setMatchStatus(this.findActiveIndex, this.findMatches.length, this.findTruncated);
+    view.setFindHighlights(this.findMatches, this.findActiveIndex);
+    if (this.findActiveIndex >= 0) {
+      view.selectRangeAndScroll(this.findMatches[this.findActiveIndex]);
+    }
+  }
+
+  private performReplaceOne(replacement: string): void {
+    const view = this.getActiveEditorView();
+    if (!view) return;
+    this.refreshFindMatches(true, false);
+    if (this.findActiveIndex < 0 || this.findMatches.length === 0) return;
+    const match = this.findMatches[this.findActiveIndex];
+    const replaced = replaceSingle(view.getValue(), match, replacement);
+    if (!view.applyLocalEdit(replaced.text, replaced.selection, "replace")) return;
+    this.refreshFindMatches(true, true);
+  }
+
+  private performReplaceAll(replacement: string): void {
+    const view = this.getActiveEditorView();
+    const query = this.findBar.getQuery();
+    if (!view || query.length === 0) return;
+    const result = replaceAll(view.getValue(), query, replacement, this.findBar.getOptions());
+    if (result.count === 0) return;
+    const curSel = view.getSelection();
+    if (!view.applyLocalEdit(result.text, curSel, "replace")) return;
+    this.refreshFindMatches(true, false);
+  }
+
+  private performGoToLine(): void {
+    const view = this.getActiveEditorView();
+    if (!view) return;
+    const raw = window.prompt(this.i18n.t("dialog.goToLine"), "1");
+    if (raw === null) return;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed)) return;
+    const offset = getLineStartOffset(view.getValue(), parsed);
+    view.selectRangeAndScroll({ start: offset, end: offset });
+  }
+
+  private performTrimTrailing(): void {
+    const view = this.getActiveEditorView();
+    if (!view) return;
+    const res = trimTrailingWhitespace(view.getValue());
+    if (!res.changed) return;
+    const sel = view.getSelection();
+    view.applyLocalEdit(res.text, sel, "replace");
   }
 
   private createNewTab(): void {
@@ -921,6 +1080,9 @@ class Saku2App {
         this.syncTabViews(tab.id, res.text, undefined, undefined, view);
         this.scheduleMdSync(tab.id);
         this.renderChrome();
+        if (this.findBar.isOpen()) {
+          this.refreshFindMatches(false, false);
+        }
       },
       onCursorChange: ({ line, col, chars }) => {
         this.activeSide = side;
@@ -1012,6 +1174,9 @@ class Saku2App {
     });
 
     this.panesContainer.append(left, splitter, right);
+    if (this.findBar.isOpen()) {
+      this.refreshFindMatches(true, false);
+    }
   }
 
   private renderTabs(): void {
@@ -1087,6 +1252,9 @@ class Saku2App {
   private renderAll(): void {
     this.renderPanes();
     this.renderChrome();
+    if (this.findBar.isOpen()) {
+      this.refreshFindMatches(true, false);
+    }
   }
 }
 

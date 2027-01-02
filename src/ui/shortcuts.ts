@@ -4,6 +4,9 @@ export interface ShortcutHandlers {
   readonly onSave: () => void;
   readonly onSaveAs: () => void;
   readonly onCloseTab: () => void;
+  readonly onFind: () => void;
+  readonly onReplace: () => void;
+  readonly onGoToLine: () => void;
   readonly onToggleHistory: () => void;
   readonly onToggleTerminal: () => void;
   readonly onToggleSplit: () => void;
@@ -36,6 +39,18 @@ export function attachShortcuts(handlers: ShortcutHandlers): () => void {
       event.preventDefault();
       event.stopPropagation();
       handlers.onCloseTab();
+    } else if (key === "f" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onFind();
+    } else if (key === "h" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onReplace();
+    } else if (key === "g" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onGoToLine();
     } else if (key === "h" && event.shiftKey) {
       event.preventDefault();
       handlers.onToggleHistory();

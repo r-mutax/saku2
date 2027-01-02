@@ -34,6 +34,8 @@
   --syn-number: #9c5218;
   --syn-punct: #5c6570;
   --syn-ws: rgba(101, 109, 118, 0.45);
+  --syn-match-bg: rgba(235, 190, 70, 0.34);
+  --syn-match-active-bg: rgba(194, 87, 114, 0.34);
   --syn-selection: rgba(194, 87, 114, 0.24);
 }
 
@@ -68,6 +70,8 @@
   --syn-number: #e5b07c;
   --syn-punct: #a2aab6;
   --syn-ws: rgba(143, 152, 166, 0.45);
+  --syn-match-bg: rgba(214, 174, 72, 0.28);
+  --syn-match-active-bg: rgba(224, 123, 148, 0.38);
   --syn-selection: rgba(224, 123, 148, 0.28);
 }
 
@@ -580,6 +584,69 @@ body,
   overflow: visible;
   color: var(--syn-ws);
   pointer-events: none;
+}
+
+.syn-match {
+  background: var(--syn-match-bg);
+  border-radius: 2px;
+}
+
+.syn-match-active {
+  background: var(--syn-match-active-bg);
+  border-radius: 2px;
+}
+
+/* 検索・置換バー */
+.find-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.find-bar.hidden {
+  display: none;
+}
+
+.find-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.find-row.hidden {
+  display: none;
+}
+
+.find-input {
+  width: min(280px, 42vw);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 3px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+
+.find-input:focus {
+  border-color: var(--accent);
+}
+
+.find-toggle {
+  min-width: 28px;
+  text-align: center;
+}
+
+.find-count {
+  min-width: 56px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .syn-ws-tab::before {

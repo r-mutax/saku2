@@ -1,12 +1,16 @@
 import { wouldExceedEncodedLimit } from "../core/document.ts";
 import type { LineEnding } from "../core/document.ts";
-import { applyIndent, applyOutdent } from "../core/editor-indent.ts";
+import { applyAutoIndentEnter, applyIndent, applyOutdent } from "../core/editor-indent.ts";
 import type { TabWidth } from "../core/editor-indent.ts";
+import { deleteLines, duplicateLines, moveLines } from "../core/editor-lines.ts";
+import type { FindMatch } from "../core/find-replace.ts";
 import { toggleMarkdownWrap } from "../core/markdown-edit.ts";
 import { tokenize } from "../core/syntax/tokenizer.ts";
 import { MAX_LINE_CHARS, MAX_TOKENS, SYNTAX_MAX_BYTES } from "../core/syntax/types.ts";
 import type { LanguagePack } from "../core/syntax/types.ts";
 import type { ScrollPosition, SelectionRange } from "../core/types.ts";
+
+export const MAX_MATCH_SPANS = 500;
 
 export interface EditorViewCallbacks {
   readonly onCommit: (input: {
@@ -38,6 +42,8 @@ export class EditorView {
   private tabWidth: TabWidth = 2;
   private insertSpaces = false;
   private showWhitespace = false;
+  private findMatches: readonly FindMatch[] = [];
+  private activeFindIndex = -1;
   private highlightRafId: number | null = null;
   private highlightVisible = false;
   private pendingExternalValue: string | null = null;
@@ -46,6 +52,7 @@ export class EditorView {
   private lastHighlightedText: string | null = null;
   private lastHighlightedPack: LanguagePack | null = null;
   private lastHighlightedWhitespace = false;
+  private lastHighlightedFindSig = "";
   private lastSelection: SelectionRange = { start: 0, end: 0 };
   private lastScroll: ScrollPosition = { top: 0, left: 0 };
   private lastRenderedLineCount = 0;
@@ -120,6 +127,7 @@ export class EditorView {
     this.textarea.addEventListener("keydown", (event) => {
       if (event.isComposing || this.composing) return;
       const mod = event.ctrlKey || event.metaKey;
+
       if (event.key === "Tab" && !mod && !event.altKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -130,24 +138,62 @@ export class EditorView {
         const result = event.shiftKey
           ? applyOutdent(this.textarea.value, selection, this.tabWidth)
           : applyIndent(this.textarea.value, selection, this.tabWidth, this.insertSpaces);
-        if (result.text === this.textarea.value) return;
-        if (wouldExceedEncodedLimit(result.text, this.callbacks.getEncodeOptions())) {
-          this.callbacks.onPasteRejected();
-          return;
-        }
-        this.snapshotState();
-        const prevScrollTop = this.textarea.scrollTop;
-        const prevScrollLeft = this.textarea.scrollLeft;
-        this.textarea.value = result.text;
-        this.textarea.setSelectionRange(result.selection.start, result.selection.end);
-        this.textarea.scrollTop = prevScrollTop;
-        this.textarea.scrollLeft = prevScrollLeft;
-        this.emitCommit("replace");
-        this.scheduleHighlight();
+        this.applyLocalEdit(result.text, result.selection, "replace");
         return;
       }
+
+      if (event.key === "Enter" && !mod && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        const selection: SelectionRange = {
+          start: this.textarea.selectionStart,
+          end: this.textarea.selectionEnd,
+        };
+        const result = applyAutoIndentEnter(
+          this.textarea.value,
+          selection,
+          this.tabWidth,
+          this.insertSpaces,
+        );
+        this.applyLocalEdit(result.text, result.selection, "typing");
+        return;
+      }
+
+      if (event.altKey && !mod && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        event.preventDefault();
+        event.stopPropagation();
+        const selection: SelectionRange = {
+          start: this.textarea.selectionStart,
+          end: this.textarea.selectionEnd,
+        };
+        const result =
+          event.shiftKey && event.key === "ArrowDown"
+            ? duplicateLines(this.textarea.value, selection, "down")
+            : !event.shiftKey
+              ? moveLines(
+                  this.textarea.value,
+                  selection,
+                  event.key === "ArrowUp" ? "up" : "down",
+                )
+              : null;
+        if (result) {
+          this.applyLocalEdit(result.text, result.selection, "replace");
+        }
+        return;
+      }
+
       if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
+      if (key === "k" && event.shiftKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        const result = deleteLines(this.textarea.value, {
+          start: this.textarea.selectionStart,
+          end: this.textarea.selectionEnd,
+        });
+        this.applyLocalEdit(result.text, result.selection, "delete");
+        return;
+      }
       if (key === "z" && event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
@@ -351,10 +397,68 @@ export class EditorView {
     this.scheduleHighlight();
   }
 
+  applyLocalEdit(
+    nextText: string,
+    selection: SelectionRange,
+    editKind: "typing" | "delete" | "paste" | "cut" | "replace",
+  ): boolean {
+    if (nextText === this.textarea.value) return false;
+    if (wouldExceedEncodedLimit(nextText, this.callbacks.getEncodeOptions())) {
+      this.callbacks.onPasteRejected();
+      return false;
+    }
+    this.snapshotState();
+    const prevScrollTop = this.textarea.scrollTop;
+    const prevScrollLeft = this.textarea.scrollLeft;
+    this.textarea.value = nextText;
+    const clampedStart = Math.max(0, Math.min(nextText.length, selection.start));
+    const clampedEnd = Math.max(clampedStart, Math.min(nextText.length, selection.end));
+    this.textarea.setSelectionRange(clampedStart, clampedEnd);
+    this.textarea.scrollTop = prevScrollTop;
+    this.textarea.scrollLeft = prevScrollLeft;
+    this.emitCommit(editKind);
+    this.scheduleHighlight();
+    return true;
+  }
+
+  selectRangeAndScroll(selection: SelectionRange): void {
+    const val = this.textarea.value;
+    const start = Math.max(0, Math.min(val.length, selection.start));
+    const end = Math.max(start, Math.min(val.length, selection.end));
+    this.textarea.focus();
+    this.textarea.setSelectionRange(start, end);
+
+    // 選択先頭行がビューポート内へ収まるようにスクロール位置を合わせる
+    let lineIndex = 0;
+    for (let i = 0; i < start; i++) {
+      if (val.charCodeAt(i) === 10) lineIndex++;
+    }
+    const lineHeight =
+      parseFloat(window.getComputedStyle(this.textarea).lineHeight) || 22;
+    const targetY = lineIndex * lineHeight;
+    const viewHeight = this.textarea.clientHeight;
+    if (targetY < this.textarea.scrollTop || targetY + lineHeight > this.textarea.scrollTop + viewHeight) {
+      this.textarea.scrollTop = Math.max(0, targetY - viewHeight / 3);
+    }
+    this.snapshotState();
+    this.updateCursorUi();
+    this.syncOverlayScroll();
+  }
+
+  setFindHighlights(matches: readonly FindMatch[], activeIndex: number): void {
+    this.findMatches = matches.length > MAX_MATCH_SPANS ? matches.slice(0, MAX_MATCH_SPANS) : matches;
+    this.activeFindIndex = activeIndex;
+    if (!this.needsOverlay()) {
+      this.clearHighlight();
+      return;
+    }
+    this.scheduleHighlight(true);
+  }
+
   setLanguagePack(pack: LanguagePack | null): void {
     if (this.pack === pack) return;
     this.pack = pack;
-    if (!pack && !this.showWhitespace) {
+    if (!this.needsOverlay()) {
       this.clearHighlight();
       return;
     }
@@ -371,13 +475,24 @@ export class EditorView {
     this.insertSpaces = options.insertSpaces;
     this.showWhitespace = options.showWhitespace;
     if (wsChanged) {
-      if (!this.pack && !this.showWhitespace) {
+      if (!this.needsOverlay()) {
         this.clearHighlight();
       } else {
         this.scheduleHighlight(true);
       }
     }
     this.syncOverlayScroll();
+  }
+
+  private needsOverlay(): boolean {
+    return this.pack !== null || this.showWhitespace || this.findMatches.length > 0;
+  }
+
+  private getFindSignature(activeMatches: readonly FindMatch[], activeIndex: number): string {
+    if (activeMatches.length === 0) return "";
+    const first = activeMatches[0];
+    const last = activeMatches[activeMatches.length - 1];
+    return `${activeMatches.length}:${activeIndex}:${first.start}:${last.end}`;
   }
 
   dispose(): void {
@@ -415,6 +530,7 @@ export class EditorView {
     this.lastHighlightedText = null;
     this.lastHighlightedPack = null;
     this.lastHighlightedWhitespace = false;
+    this.lastHighlightedFindSig = "";
   }
 
   private appendTextWithWhitespace(
@@ -457,6 +573,56 @@ export class EditorView {
     return true;
   }
 
+  private appendRangeWithMatches(
+    parent: DocumentFragment | HTMLElement,
+    fullText: string,
+    start: number,
+    end: number,
+    matches: readonly FindMatch[],
+    activeIndex: number,
+    matchState: { index: number },
+    budget: { remaining: number },
+  ): boolean {
+    if (matches.length === 0) {
+      return this.appendTextWithWhitespace(parent, fullText.slice(start, end), budget);
+    }
+    let cursor = start;
+    while (matchState.index < matches.length && matches[matchState.index].end <= cursor) {
+      matchState.index++;
+    }
+    let idx = matchState.index;
+    while (idx < matches.length && cursor < end) {
+      const m = matches[idx];
+      if (m.start >= end) break;
+      const mStart = Math.max(cursor, m.start);
+      const mEnd = Math.min(end, m.end);
+      if (mStart > cursor) {
+        if (!this.appendTextWithWhitespace(parent, fullText.slice(cursor, mStart), budget)) {
+          return false;
+        }
+      }
+      if (mEnd > mStart) {
+        const span = document.createElement("span");
+        span.className = idx === activeIndex ? "syn-match syn-match-active" : "syn-match";
+        if (!this.appendTextWithWhitespace(span, fullText.slice(mStart, mEnd), budget)) {
+          return false;
+        }
+        parent.appendChild(span);
+      }
+      cursor = mEnd;
+      if (m.end <= end) {
+        idx++;
+        matchState.index = idx;
+      } else {
+        break;
+      }
+    }
+    if (cursor < end) {
+      return this.appendTextWithWhitespace(parent, fullText.slice(cursor, end), budget);
+    }
+    return true;
+  }
+
   private exceedsPlainOverlayLimits(text: string): boolean {
     if (text.length > SYNTAX_MAX_BYTES) return true;
     let lineLen = 0;
@@ -474,15 +640,18 @@ export class EditorView {
   private scheduleHighlight(force = false): void {
     if (this.disposed) return;
     if (this.composing && !this.showWhitespace) return;
-    if (!this.pack && !this.showWhitespace) {
+    if (!this.needsOverlay()) {
       this.clearHighlight();
       return;
     }
     const effectivePack = this.composing ? null : this.pack;
+    const effectiveMatches = this.composing ? [] : this.findMatches;
+    const findSig = this.getFindSignature(effectiveMatches, this.activeFindIndex);
     if (
       !force &&
       this.lastHighlightedPack === effectivePack &&
       this.lastHighlightedWhitespace === this.showWhitespace &&
+      this.lastHighlightedFindSig === findSig &&
       this.lastHighlightedText === this.textarea.value
     ) {
       this.setHighlightVisible(true);
@@ -499,17 +668,20 @@ export class EditorView {
   private renderHighlightNow(force = false): void {
     if (this.disposed) return;
     if (this.composing && !this.showWhitespace) return;
-    // IME 変換中は構文トークナイズをスキップし、空白・全角スペース・タブ記号のみ軽量描画する
+    // IME 変換中は構文トークナイズ・検索一致をスキップし、空白・全角スペース・タブ記号のみ軽量描画する
     const pack = this.composing ? null : this.pack;
-    if (!pack && !this.showWhitespace) {
+    const matches = this.composing ? [] : this.findMatches;
+    if (!pack && !this.showWhitespace && matches.length === 0) {
       this.clearHighlight();
       return;
     }
     const text = this.textarea.value;
+    const findSig = this.getFindSignature(matches, this.activeFindIndex);
     if (
       !force &&
       this.lastHighlightedPack === pack &&
       this.lastHighlightedWhitespace === this.showWhitespace &&
+      this.lastHighlightedFindSig === findSig &&
       this.lastHighlightedText === text
     ) {
       this.setHighlightVisible(true);
@@ -518,6 +690,7 @@ export class EditorView {
     }
     const frag = document.createDocumentFragment();
     const budget = { remaining: MAX_TOKENS };
+    const matchState = { index: 0 };
 
     if (pack) {
       const res = tokenize(text, pack);
@@ -528,16 +701,37 @@ export class EditorView {
       }
       for (let i = 0; i < res.tokens.length; i++) {
         const token = res.tokens[i];
-        const slice = text.slice(token.start, token.end);
         if (token.kind === "plain") {
-          if (!this.appendTextWithWhitespace(frag, slice, budget)) {
+          if (
+            !this.appendRangeWithMatches(
+              frag,
+              text,
+              token.start,
+              token.end,
+              matches,
+              this.activeFindIndex,
+              matchState,
+              budget,
+            )
+          ) {
             this.clearHighlight();
             return;
           }
         } else {
           const span = document.createElement("span");
           span.className = `syn-${token.kind}`;
-          if (!this.appendTextWithWhitespace(span, slice, budget)) {
+          if (
+            !this.appendRangeWithMatches(
+              span,
+              text,
+              token.start,
+              token.end,
+              matches,
+              this.activeFindIndex,
+              matchState,
+              budget,
+            )
+          ) {
             this.clearHighlight();
             return;
           }
@@ -549,7 +743,18 @@ export class EditorView {
         this.clearHighlight();
         return;
       }
-      if (!this.appendTextWithWhitespace(frag, text, budget)) {
+      if (
+        !this.appendRangeWithMatches(
+          frag,
+          text,
+          0,
+          text.length,
+          matches,
+          this.activeFindIndex,
+          matchState,
+          budget,
+        )
+      ) {
         this.clearHighlight();
         return;
       }
@@ -562,6 +767,7 @@ export class EditorView {
     this.lastHighlightedText = text;
     this.lastHighlightedPack = pack;
     this.lastHighlightedWhitespace = this.showWhitespace;
+    this.lastHighlightedFindSig = findSig;
     this.setHighlightVisible(true);
     this.syncOverlayScroll();
   }

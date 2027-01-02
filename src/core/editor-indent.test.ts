@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { applyIndent, applyOutdent } from "./editor-indent.ts";
+import { applyAutoIndentEnter, applyIndent, applyOutdent } from "./editor-indent.ts";
 
 describe("editor-indent", () => {
   it("inserts literal tab or soft spaces at cursor", () => {
@@ -51,6 +51,26 @@ describe("editor-indent", () => {
     assert.deepEqual(applyOutdent("hello", { start: 2, end: 2 }, 4), {
       text: "hello",
       selection: { start: 2, end: 2 },
+    });
+  });
+
+  it("auto-indents on Enter inheriting leading whitespace and adding level after '{'", () => {
+    assert.deepEqual(applyAutoIndentEnter("  foo", { start: 5, end: 5 }, 2, true), {
+      text: "  foo\n  ",
+      selection: { start: 8, end: 8 },
+    });
+    assert.deepEqual(applyAutoIndentEnter("  if (x) { ", { start: 11, end: 11 }, 2, true), {
+      text: "  if (x) { \n    ",
+      selection: { start: 16, end: 16 },
+    });
+    assert.deepEqual(applyAutoIndentEnter("\tfn main() {", { start: 12, end: 12 }, 4, false), {
+      text: "\tfn main() {\n\t\t",
+      selection: { start: 15, end: 15 },
+    });
+    // カーソルが先頭空白の途中にある場合はカーソル位置までの空白だけ継承する
+    assert.deepEqual(applyAutoIndentEnter("    foo", { start: 2, end: 2 }, 2, true), {
+      text: "  \n    foo",
+      selection: { start: 5, end: 5 },
     });
   });
 });
