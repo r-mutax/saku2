@@ -16,6 +16,7 @@ export interface MenuBarActions {
   readonly onToggleSplit: () => void;
   readonly onToggleFolderTree: () => void;
   readonly onToggleHistory: () => void;
+  readonly onToggleOutline: () => void;
   readonly onToggleTerminal: () => void;
   readonly onOpenSettings: () => void;
 }
@@ -72,6 +73,7 @@ export class MenuBar {
         items: [
           { labelKey: "menu.view.folderTree", action: actions.onToggleFolderTree },
           { labelKey: "menu.view.history", action: actions.onToggleHistory },
+          { labelKey: "menu.view.outline", action: actions.onToggleOutline },
           { labelKey: "menu.view.terminal", action: actions.onToggleTerminal },
           { labelKey: "menu.view.settingsItem", action: actions.onOpenSettings },
         ],

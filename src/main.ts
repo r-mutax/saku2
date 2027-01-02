@@ -21,6 +21,8 @@ import {
 import type { FindMatch } from "./core/find-replace.ts";
 import { FolderTreeModel } from "./core/folder-tree-model.ts";
 import type { TreeEntry } from "./core/folder-tree-model.ts";
+import { extractOutline } from "./core/outline.ts";
+import type { OutlineItem } from "./core/outline.ts";
 import {
   getCachedLanguagePack,
   loadLanguagePack,
@@ -36,6 +38,7 @@ import { FolderTreePanel } from "./ui/folder-tree.ts";
 import { HistoryPanel } from "./ui/history-panel.ts";
 import { renderMarkdownPreview } from "./ui/markdown-preview.ts";
 import { MenuBar } from "./ui/menu-bar.ts";
+import { OutlinePanel } from "./ui/outline-panel.ts";
 import { SettingsDialog } from "./ui/settings-dialog.ts";
 import {
   computeLineHeightPx,
@@ -104,6 +107,8 @@ class Saku2App {
   private treeOpen = false;
   private treeLoadSeq = 0;
   private historyOpen = false;
+  private outlineOpen = false;
+  private outlineTimer: number | null = null;
   private terminalOpen = false;
   private mdSyncTimer: number | null = null;
   private exitConfirmed = false;
@@ -121,6 +126,7 @@ class Saku2App {
   private readonly folderTreePanel: FolderTreePanel;
   private readonly panesContainer: HTMLDivElement;
   private readonly historyPanel: HistoryPanel;
+  private readonly outlinePanel: OutlinePanel;
   private readonly terminalPanel: TerminalPanel;
   private readonly settingsDialog: SettingsDialog;
   private readonly statusEncEl: HTMLSpanElement;
@@ -128,6 +134,7 @@ class Saku2App {
   private readonly statusPosEl: HTMLSpanElement;
   private readonly statusLimitEl: HTMLSpanElement;
   private readonly statusTreeBtn: HTMLButtonElement;
+  private readonly statusOutlineBtn: HTMLButtonElement;
   private readonly statusHistoryBtn: HTMLButtonElement;
   private readonly statusTermBtn: HTMLButtonElement;
 
@@ -189,6 +196,7 @@ class Saku2App {
       onToggleSplit: () => this.toggleSplit(),
       onToggleFolderTree: () => this.toggleFolderTree(),
       onToggleHistory: () => this.toggleHistory(),
+      onToggleOutline: () => this.toggleOutline(),
       onToggleTerminal: () => this.toggleTerminal(),
       onOpenSettings: () => this.settingsDialog.toggle(this.theme, this.editorSettings),
     });
@@ -249,7 +257,19 @@ class Saku2App {
         this.renderChrome();
       },
     });
-    workspace.append(this.folderTreePanel.element, this.panesContainer, this.historyPanel.element);
+    this.outlinePanel = new OutlinePanel(this.i18n, {
+      onJump: (item) => this.jumpOutline(item),
+      onClose: () => {
+        this.outlineOpen = false;
+        this.renderChrome();
+      },
+    });
+    workspace.append(
+      this.folderTreePanel.element,
+      this.panesContainer,
+      this.outlinePanel.element,
+      this.historyPanel.element,
+    );
 
     // 埋め込みターミナル
     this.terminalPanel = new TerminalPanel(this.i18n, {
@@ -283,6 +303,9 @@ class Saku2App {
     this.statusTreeBtn = document.createElement("button");
     this.statusTreeBtn.className = "status-btn hidden";
     this.statusTreeBtn.addEventListener("click", () => this.toggleFolderTree());
+    this.statusOutlineBtn = document.createElement("button");
+    this.statusOutlineBtn.className = "status-btn";
+    this.statusOutlineBtn.addEventListener("click", () => this.toggleOutline());
     this.statusHistoryBtn = document.createElement("button");
     this.statusHistoryBtn.className = "status-btn";
     this.statusHistoryBtn.title = "Ctrl+Shift+H";
@@ -298,6 +321,7 @@ class Saku2App {
       this.statusLimitEl,
       statusSpacer,
       this.statusTreeBtn,
+      this.statusOutlineBtn,
       this.statusHistoryBtn,
       this.statusTermBtn,
     );
@@ -370,6 +394,10 @@ class Saku2App {
     if (this.mdSyncTimer !== null) {
       window.clearTimeout(this.mdSyncTimer);
       this.mdSyncTimer = null;
+    }
+    if (this.outlineTimer !== null) {
+      window.clearTimeout(this.outlineTimer);
+      this.outlineTimer = null;
     }
     if (this.folderModel.rootId && isTauriRuntime()) {
       void invoke("fs_close_folder", { rootId: this.folderModel.rootId });
@@ -952,6 +980,56 @@ class Saku2App {
     this.renderChrome();
   }
 
+  private toggleOutline(): void {
+    this.outlineOpen = !this.outlineOpen;
+    this.renderOutlineNow();
+    this.renderChrome();
+  }
+
+  private scheduleOutlineRefresh(): void {
+    if (!this.outlineOpen) return;
+    if (this.outlineTimer !== null) {
+      window.clearTimeout(this.outlineTimer);
+    }
+    this.outlineTimer = window.setTimeout(() => {
+      this.outlineTimer = null;
+      this.renderOutlineNow();
+    }, 250);
+  }
+
+  private renderOutlineNow(): void {
+    if (!this.outlineOpen) {
+      this.outlinePanel.render({ open: false, items: [], truncated: false });
+      return;
+    }
+    const tab = this.getActiveTab();
+    const history = tab ? this.getHistory(tab.id) : null;
+    if (!tab || !history) {
+      this.outlinePanel.render({ open: true, items: [], truncated: false });
+      return;
+    }
+    const packId = resolvePackIdForFileName(tab.title);
+    const pack = packId ? getCachedLanguagePack(packId) : null;
+    if (packId && !pack) {
+      void loadLanguagePack(packId).then((loaded) => {
+        if (!loaded || !this.outlineOpen || this.getActiveTab()?.id !== tab.id) return;
+        this.renderOutlineNow();
+      });
+    }
+    const result = extractOutline(history.getText(), tab.title, pack);
+    this.outlinePanel.render({
+      open: true,
+      items: result.items,
+      truncated: result.truncated,
+    });
+  }
+
+  private jumpOutline(item: OutlineItem): void {
+    const view = this.getActiveEditorView();
+    if (!view) return;
+    view.selectRangeAndScroll({ start: item.offset, end: item.offset });
+  }
+
   private toggleTerminal(): void {
     this.terminalOpen = !this.terminalOpen;
     this.terminalPanel.setOpen(this.terminalOpen);
@@ -1079,6 +1157,7 @@ class Saku2App {
         if (res.degraded) this.degradedTabs.add(tab.id);
         this.syncTabViews(tab.id, res.text, undefined, undefined, view);
         this.scheduleMdSync(tab.id);
+        this.scheduleOutlineRefresh();
         this.renderChrome();
         if (this.findBar.isOpen()) {
           this.refreshFindMatches(false, false);
@@ -1234,6 +1313,8 @@ class Saku2App {
     this.statusTreeBtn.textContent = this.i18n.t("menu.view.folderTree");
     this.statusTreeBtn.classList.toggle("on", hasFolder && this.treeOpen);
 
+    this.statusOutlineBtn.textContent = this.i18n.t("menu.view.outline");
+    this.statusOutlineBtn.classList.toggle("on", this.outlineOpen);
     this.statusHistoryBtn.textContent = this.i18n.t("menu.view.history");
     this.statusHistoryBtn.classList.toggle("on", this.historyOpen);
     this.statusTermBtn.textContent = this.i18n.t("menu.view.terminal");
@@ -1252,6 +1333,7 @@ class Saku2App {
   private renderAll(): void {
     this.renderPanes();
     this.renderChrome();
+    this.renderOutlineNow();
     if (this.findBar.isOpen()) {
       this.refreshFindMatches(true, false);
     }
