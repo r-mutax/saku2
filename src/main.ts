@@ -261,6 +261,7 @@ class Saku2App {
       onJump: (item) => this.jumpOutline(item),
       onClose: () => {
         this.outlineOpen = false;
+        this.renderOutlineNow();
         this.renderChrome();
       },
     });
@@ -840,7 +841,7 @@ class Saku2App {
       } catch {
         // ignore stop error
       }
-      await getCurrentWindow().close();
+      await getCurrentWindow().destroy();
     }
   }
 
