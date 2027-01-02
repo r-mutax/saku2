@@ -37,6 +37,8 @@
   --syn-match-bg: rgba(235, 190, 70, 0.34);
   --syn-match-active-bg: rgba(194, 87, 114, 0.34);
   --syn-selection: rgba(194, 87, 114, 0.24);
+  --syn-rect-bg: rgba(63, 145, 98, 0.26);
+  --syn-rect-caret: #c25772;
 }
 
 [data-theme="dark"] {
@@ -73,6 +75,8 @@
   --syn-match-bg: rgba(214, 174, 72, 0.28);
   --syn-match-active-bg: rgba(224, 123, 148, 0.38);
   --syn-selection: rgba(224, 123, 148, 0.28);
+  --syn-rect-bg: rgba(88, 184, 125, 0.3);
+  --syn-rect-caret: #e07b94;
 }
 
 * {
@@ -534,6 +538,10 @@ body,
   color: var(--text);
 }
 
+.editor-stack.has-rect-selection .editor-textarea::selection {
+  background: transparent;
+}
+
 .syn-keyword {
   color: var(--syn-keyword);
 }
@@ -594,6 +602,31 @@ body,
 .syn-match-active {
   background: var(--syn-match-active-bg);
   border-radius: 2px;
+}
+
+.syn-rect {
+  background: var(--syn-rect-bg);
+  border-radius: 1px;
+}
+
+.syn-rect-caret {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: var(--code-lh);
+  vertical-align: top;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.syn-rect-caret::before {
+  content: "";
+  position: absolute;
+  left: -0.75px;
+  top: 0;
+  width: 1.5px;
+  height: var(--code-lh);
+  background: var(--syn-rect-caret);
 }
 
 /* 検索・置換バー */

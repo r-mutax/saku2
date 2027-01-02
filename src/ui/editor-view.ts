@@ -5,6 +5,18 @@ import type { TabWidth } from "../core/editor-indent.ts";
 import { deleteLines, duplicateLines, moveLines } from "../core/editor-lines.ts";
 import type { FindMatch } from "../core/find-replace.ts";
 import { toggleMarkdownWrap } from "../core/markdown-edit.ts";
+import {
+  MAX_RECT_COL,
+  copyRect,
+  deleteRect,
+  extendRectSelection,
+  getRectLineSpans,
+  offsetToRectPoint,
+  pasteRect,
+  rectPointToOffset,
+  splitLineSlices,
+} from "../core/rect-selection.ts";
+import type { RectLineSpan, RectPoint, RectSelection } from "../core/rect-selection.ts";
 import { tokenize } from "../core/syntax/tokenizer.ts";
 import { MAX_LINE_CHARS, MAX_TOKENS, SYNTAX_MAX_BYTES } from "../core/syntax/types.ts";
 import type { LanguagePack } from "../core/syntax/types.ts";
@@ -44,6 +56,12 @@ export class EditorView {
   private showWhitespace = false;
   private findMatches: readonly FindMatch[] = [];
   private activeFindIndex = -1;
+  private rectSelection: RectSelection | null = null;
+  private rectDragCleanup: (() => void) | null = null;
+  private suppressNextClickClear = false;
+  private measureCanvas: HTMLCanvasElement | null = null;
+  private cachedMeasureFont = "";
+  private cachedCharWidth = 0;
   private highlightRafId: number | null = null;
   private highlightVisible = false;
   private pendingExternalValue: string | null = null;
@@ -53,6 +71,8 @@ export class EditorView {
   private lastHighlightedPack: LanguagePack | null = null;
   private lastHighlightedWhitespace = false;
   private lastHighlightedFindSig = "";
+  private lastHighlightedRectSig = "";
+  private lastHighlightedTabWidth: TabWidth = 2;
   private lastSelection: SelectionRange = { start: 0, end: 0 };
   private lastScroll: ScrollPosition = { top: 0, left: 0 };
   private lastRenderedLineCount = 0;
@@ -92,6 +112,8 @@ export class EditorView {
 
     this.textarea.addEventListener("compositionstart", () => {
       this.composing = true;
+      this.stopRectDrag();
+      this.clearRectSelection();
       this.cancelHighlightFrame();
       if (this.showWhitespace) {
         // 空白可視化 ON 時は、背面テキストを透明化したまま空白/全角スペース/タブ記号のみ同期表示する
@@ -124,11 +146,67 @@ export class EditorView {
       this.scheduleHighlight(true);
     });
 
+    this.textarea.addEventListener("mousedown", (event) => {
+      if (event.button !== 0 || this.composing) return;
+      if (event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        this.textarea.focus();
+        const anchor = this.clientPointToRectPoint(event.clientX, event.clientY);
+        this.suppressNextClickClear = true;
+        this.setRectSelection({ anchor, active: anchor });
+        this.moveNativeCaretToRectPoint(anchor);
+        this.startRectDrag(anchor);
+        return;
+      }
+      if (this.rectSelection !== null) {
+        this.clearRectSelection();
+      }
+    });
+
     this.textarea.addEventListener("keydown", (event) => {
       if (event.isComposing || this.composing) return;
       const mod = event.ctrlKey || event.metaKey;
 
+      if (event.key === "Escape" && !mod && !event.altKey && !event.shiftKey) {
+        if (this.rectSelection !== null) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.clearRectSelection();
+        }
+        return;
+      }
+
+      if (
+        (event.key === "Delete" || event.key === "Backspace") &&
+        !mod &&
+        !event.altKey &&
+        this.rectSelection !== null
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.performRectDelete("delete");
+        return;
+      }
+
+      if (
+        !event.altKey &&
+        !mod &&
+        this.rectSelection !== null &&
+        (event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "Home" ||
+          event.key === "End" ||
+          event.key === "PageUp" ||
+          event.key === "PageDown")
+      ) {
+        this.clearRectSelection();
+        return;
+      }
+
       if (event.key === "Tab" && !mod && !event.altKey) {
+        this.clearRectSelection();
         event.preventDefault();
         event.stopPropagation();
         const selection: SelectionRange = {
@@ -143,6 +221,7 @@ export class EditorView {
       }
 
       if (event.key === "Enter" && !mod && !event.altKey && !event.shiftKey) {
+        this.clearRectSelection();
         event.preventDefault();
         event.stopPropagation();
         const selection: SelectionRange = {
@@ -159,32 +238,69 @@ export class EditorView {
         return;
       }
 
-      if (event.altKey && !mod && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      if (
+        event.altKey &&
+        event.shiftKey &&
+        !mod &&
+        (event.key === "ArrowUp" ||
+          event.key === "ArrowDown" ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        const text = this.textarea.value;
+        const lineCount = splitLineSlices(text).length;
+        const base =
+          this.rectSelection ??
+          (() => {
+            const point = offsetToRectPoint(text, this.textarea.selectionStart, this.tabWidth);
+            return { anchor: point, active: point };
+          })();
+        const deltaLine = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+        const deltaCol = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+        const next = extendRectSelection(base, deltaLine, deltaCol, lineCount);
+        this.setRectSelection(next);
+        this.moveNativeCaretToRectPoint(next.active);
+        return;
+      }
+
+      if (event.altKey && !event.shiftKey && !mod && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        this.clearRectSelection();
         event.preventDefault();
         event.stopPropagation();
         const selection: SelectionRange = {
           start: this.textarea.selectionStart,
           end: this.textarea.selectionEnd,
         };
-        const result =
-          event.shiftKey && event.key === "ArrowDown"
-            ? duplicateLines(this.textarea.value, selection, "down")
-            : !event.shiftKey
-              ? moveLines(
-                  this.textarea.value,
-                  selection,
-                  event.key === "ArrowUp" ? "up" : "down",
-                )
-              : null;
-        if (result) {
-          this.applyLocalEdit(result.text, result.selection, "replace");
-        }
+        const result = moveLines(
+          this.textarea.value,
+          selection,
+          event.key === "ArrowUp" ? "up" : "down",
+        );
+        this.applyLocalEdit(result.text, result.selection, "replace");
         return;
       }
 
       if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
+      if (key === "d" && event.shiftKey) {
+        this.clearRectSelection();
+        event.preventDefault();
+        event.stopPropagation();
+        const result = duplicateLines(
+          this.textarea.value,
+          {
+            start: this.textarea.selectionStart,
+            end: this.textarea.selectionEnd,
+          },
+          "down",
+        );
+        this.applyLocalEdit(result.text, result.selection, "replace");
+        return;
+      }
       if (key === "k" && event.shiftKey) {
+        this.clearRectSelection();
         event.preventDefault();
         event.stopPropagation();
         const result = deleteLines(this.textarea.value, {
@@ -231,9 +347,28 @@ export class EditorView {
       }
     });
 
+    this.textarea.addEventListener("copy", (event) => {
+      if (this.rectSelection === null || this.composing) return;
+      const copied = copyRect(this.textarea.value, this.rectSelection, this.tabWidth);
+      if (event.clipboardData) {
+        event.clipboardData.setData("text/plain", copied);
+        event.preventDefault();
+      }
+    });
+
     this.textarea.addEventListener("paste", (event) => {
       const pasted = event.clipboardData?.getData("text/plain") ?? "";
       if (!pasted) return;
+      if (this.rectSelection !== null && !this.composing) {
+        event.preventDefault();
+        const res = pasteRect(this.textarea.value, this.rectSelection, pasted, this.tabWidth);
+        if (res.text !== this.textarea.value) {
+          if (this.applyLocalEdit(res.text, res.selection, "paste")) {
+            this.setRectSelection(res.rect);
+          }
+        }
+        return;
+      }
       const start = this.textarea.selectionStart;
       const end = this.textarea.selectionEnd;
       const candidate =
@@ -250,7 +385,14 @@ export class EditorView {
       });
     });
 
-    this.textarea.addEventListener("cut", () => {
+    this.textarea.addEventListener("cut", (event) => {
+      if (this.rectSelection !== null && !this.composing) {
+        event.preventDefault();
+        const copied = copyRect(this.textarea.value, this.rectSelection, this.tabWidth);
+        event.clipboardData?.setData("text/plain", copied);
+        this.performRectDelete("cut");
+        return;
+      }
       this.snapshotState();
       this.pendingEditKind = "cut";
       queueMicrotask(() => {
@@ -259,6 +401,9 @@ export class EditorView {
     });
 
     this.textarea.addEventListener("input", () => {
+      if (this.rectSelection !== null) {
+        this.clearRectSelection();
+      }
       this.updateCursorUi();
       if (this.composing) {
         if (this.showWhitespace) this.scheduleHighlight();
@@ -274,6 +419,11 @@ export class EditorView {
     });
 
     this.textarea.addEventListener("click", () => {
+      if (this.suppressNextClickClear) {
+        this.suppressNextClickClear = false;
+      } else if (this.rectSelection !== null) {
+        this.clearRectSelection();
+      }
       this.snapshotState();
       this.updateCursorUi();
     });
@@ -383,6 +533,8 @@ export class EditorView {
       this.lastScroll = scroll;
       return;
     }
+    this.stopRectDrag();
+    this.clearRectSelection();
     this.textarea.value = text;
     this.lastKnownValue = text;
     const clampedStart = Math.max(0, Math.min(text.length, selection.start));
@@ -471,10 +623,11 @@ export class EditorView {
     readonly showWhitespace: boolean;
   }): void {
     const wsChanged = this.showWhitespace !== options.showWhitespace;
+    const tabChanged = this.tabWidth !== options.tabWidth;
     this.tabWidth = options.tabWidth;
     this.insertSpaces = options.insertSpaces;
     this.showWhitespace = options.showWhitespace;
-    if (wsChanged) {
+    if (wsChanged || (tabChanged && this.rectSelection !== null)) {
       if (!this.needsOverlay()) {
         this.clearHighlight();
       } else {
@@ -485,7 +638,122 @@ export class EditorView {
   }
 
   private needsOverlay(): boolean {
-    return this.pack !== null || this.showWhitespace || this.findMatches.length > 0;
+    return (
+      this.pack !== null ||
+      this.showWhitespace ||
+      this.findMatches.length > 0 ||
+      this.rectSelection !== null
+    );
+  }
+
+  private getRectSignature(rect: RectSelection | null): string {
+    if (!rect) return "";
+    return `${rect.anchor.line}:${rect.anchor.col}:${rect.active.line}:${rect.active.col}:${this.tabWidth}`;
+  }
+
+  private setRectSelection(rect: RectSelection | null): void {
+    this.rectSelection = rect;
+    this.editorStack.classList.toggle("has-rect-selection", rect !== null);
+    if (!this.needsOverlay()) {
+      this.clearHighlight();
+      return;
+    }
+    this.scheduleHighlight(true);
+  }
+
+  private clearRectSelection(): void {
+    if (this.rectSelection === null) return;
+    this.setRectSelection(null);
+  }
+
+  private stopRectDrag(): void {
+    if (this.rectDragCleanup) {
+      this.rectDragCleanup();
+      this.rectDragCleanup = null;
+    }
+  }
+
+  private startRectDrag(anchor: RectPoint): void {
+    this.stopRectDrag();
+    const onMove = (moveEvent: MouseEvent): void => {
+      if (this.disposed || this.composing) {
+        this.stopRectDrag();
+        return;
+      }
+      const active = this.clientPointToRectPoint(moveEvent.clientX, moveEvent.clientY);
+      this.setRectSelection({ anchor, active });
+      this.moveNativeCaretToRectPoint(active);
+    };
+    const onUp = (): void => {
+      this.stopRectDrag();
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    this.rectDragCleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }
+
+  private getMonospaceCharWidth(): number {
+    const style = window.getComputedStyle(this.textarea);
+    const fontKey = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    if (this.cachedMeasureFont === fontKey && this.cachedCharWidth > 0) {
+      return this.cachedCharWidth;
+    }
+    if (!this.measureCanvas) {
+      this.measureCanvas = document.createElement("canvas");
+    }
+    const ctx = this.measureCanvas.getContext("2d");
+    const fontSize = parseFloat(style.fontSize) || 13;
+    let width = fontSize * 0.6;
+    if (ctx) {
+      ctx.font = fontKey;
+      const sample = "0".repeat(16);
+      const measured = ctx.measureText(sample).width / sample.length;
+      if (Number.isFinite(measured) && measured > 0) {
+        width = measured;
+      }
+    }
+    this.cachedMeasureFont = fontKey;
+    this.cachedCharWidth = width;
+    return width;
+  }
+
+  private clientPointToRectPoint(clientX: number, clientY: number): RectPoint {
+    const rect = this.textarea.getBoundingClientRect();
+    const style = window.getComputedStyle(this.textarea);
+    const padLeft = parseFloat(style.paddingLeft) || 16;
+    const padTop = parseFloat(style.paddingTop) || 12;
+    const lineHeight = parseFloat(style.lineHeight) || 22;
+    const charWidth = this.getMonospaceCharWidth();
+    const lineCount = splitLineSlices(this.textarea.value).length;
+
+    const relY = clientY - rect.top - padTop + this.textarea.scrollTop;
+    const relX = clientX - rect.left - padLeft + this.textarea.scrollLeft;
+    const line = Math.max(0, Math.min(lineCount - 1, Math.floor(relY / lineHeight)));
+    const col = Math.max(0, Math.min(MAX_RECT_COL, Math.round(relX / charWidth)));
+    return { line, col };
+  }
+
+  private moveNativeCaretToRectPoint(point: RectPoint): void {
+    const offset = rectPointToOffset(this.textarea.value, point, this.tabWidth, "nearest");
+    this.textarea.setSelectionRange(offset, offset);
+    this.snapshotState();
+    this.updateCursorUi();
+  }
+
+  private performRectDelete(editKind: "delete" | "cut"): void {
+    if (!this.rectSelection) return;
+    const res = deleteRect(this.textarea.value, this.rectSelection, this.tabWidth);
+    if (res.text === this.textarea.value) {
+      this.setRectSelection(res.rect);
+      this.moveNativeCaretToRectPoint(res.rect.anchor);
+      return;
+    }
+    if (this.applyLocalEdit(res.text, res.selection, editKind)) {
+      this.setRectSelection(res.rect);
+    }
   }
 
   private getFindSignature(activeMatches: readonly FindMatch[], activeIndex: number): string {
@@ -497,6 +765,7 @@ export class EditorView {
 
   dispose(): void {
     this.disposed = true;
+    this.stopRectDrag();
     this.cancelHighlightFrame();
     this.clearHighlight();
   }
@@ -531,6 +800,7 @@ export class EditorView {
     this.lastHighlightedPack = null;
     this.lastHighlightedWhitespace = false;
     this.lastHighlightedFindSig = "";
+    this.lastHighlightedRectSig = "";
   }
 
   private appendTextWithWhitespace(
@@ -581,44 +851,101 @@ export class EditorView {
     matches: readonly FindMatch[],
     activeIndex: number,
     matchState: { index: number },
+    rectSpans: readonly RectLineSpan[],
+    rectState: { index: number },
     budget: { remaining: number },
   ): boolean {
-    if (matches.length === 0) {
+    if (matches.length === 0 && rectSpans.length === 0) {
       return this.appendTextWithWhitespace(parent, fullText.slice(start, end), budget);
     }
     let cursor = start;
     while (matchState.index < matches.length && matches[matchState.index].end <= cursor) {
       matchState.index++;
     }
-    let idx = matchState.index;
-    while (idx < matches.length && cursor < end) {
-      const m = matches[idx];
-      if (m.start >= end) break;
-      const mStart = Math.max(cursor, m.start);
-      const mEnd = Math.min(end, m.end);
-      if (mStart > cursor) {
-        if (!this.appendTextWithWhitespace(parent, fullText.slice(cursor, mStart), budget)) {
-          return false;
-        }
-      }
-      if (mEnd > mStart) {
-        const span = document.createElement("span");
-        span.className = idx === activeIndex ? "syn-match syn-match-active" : "syn-match";
-        if (!this.appendTextWithWhitespace(span, fullText.slice(mStart, mEnd), budget)) {
-          return false;
-        }
-        parent.appendChild(span);
-      }
-      cursor = mEnd;
-      if (m.end <= end) {
-        idx++;
-        matchState.index = idx;
-      } else {
-        break;
-      }
+    while (
+      rectState.index < rectSpans.length &&
+      (rectSpans[rectState.index].end < cursor ||
+        (!rectSpans[rectState.index].isCaret && rectSpans[rectState.index].end === cursor))
+    ) {
+      rectState.index++;
     }
-    if (cursor < end) {
-      return this.appendTextWithWhitespace(parent, fullText.slice(cursor, end), budget);
+
+    while (cursor < end) {
+      while (
+        rectState.index < rectSpans.length &&
+        rectSpans[rectState.index].isCaret &&
+        rectSpans[rectState.index].start === cursor
+      ) {
+        if (budget.remaining <= 0) return false;
+        budget.remaining--;
+        const caret = document.createElement("span");
+        caret.className = "syn-rect-caret";
+        parent.appendChild(caret);
+        rectState.index++;
+      }
+
+      const activeMatch =
+        matchState.index < matches.length && matches[matchState.index].start < end
+          ? matches[matchState.index]
+          : null;
+      const activeRect =
+        rectState.index < rectSpans.length &&
+        (rectSpans[rectState.index].start < end ||
+          (rectSpans[rectState.index].isCaret && rectSpans[rectState.index].start < end))
+          ? rectSpans[rectState.index]
+          : null;
+
+      const inMatch = activeMatch !== null && activeMatch.start <= cursor && activeMatch.end > cursor;
+      const inRect =
+        activeRect !== null &&
+        !activeRect.isCaret &&
+        activeRect.start <= cursor &&
+        activeRect.end > cursor;
+
+      let nextEnd = end;
+      if (activeMatch) {
+        const boundary = inMatch ? activeMatch.end : activeMatch.start;
+        if (boundary > cursor && boundary < nextEnd) nextEnd = boundary;
+      }
+      if (activeRect) {
+        const boundary = inRect ? activeRect.end : activeRect.start;
+        if (boundary > cursor && boundary < nextEnd) nextEnd = boundary;
+      }
+
+      let target: DocumentFragment | HTMLElement = parent;
+      let outer: HTMLElement | null = null;
+      if (inMatch && activeMatch) {
+        const matchSpan = document.createElement("span");
+        matchSpan.className =
+          matchState.index === activeIndex ? "syn-match syn-match-active" : "syn-match";
+        outer = matchSpan;
+        target = matchSpan;
+      }
+      if (inRect) {
+        const rectSpan = document.createElement("span");
+        rectSpan.className = "syn-rect";
+        if (outer) {
+          outer.appendChild(rectSpan);
+        } else {
+          outer = rectSpan;
+        }
+        target = rectSpan;
+      }
+
+      if (!this.appendTextWithWhitespace(target, fullText.slice(cursor, nextEnd), budget)) {
+        return false;
+      }
+      if (outer) {
+        parent.appendChild(outer);
+      }
+
+      cursor = nextEnd;
+      if (activeMatch && activeMatch.end <= cursor) {
+        matchState.index++;
+      }
+      if (activeRect && !activeRect.isCaret && activeRect.end <= cursor) {
+        rectState.index++;
+      }
     }
     return true;
   }
@@ -646,12 +973,16 @@ export class EditorView {
     }
     const effectivePack = this.composing ? null : this.pack;
     const effectiveMatches = this.composing ? [] : this.findMatches;
+    const effectiveRect = this.composing ? null : this.rectSelection;
     const findSig = this.getFindSignature(effectiveMatches, this.activeFindIndex);
+    const rectSig = this.getRectSignature(effectiveRect);
     if (
       !force &&
       this.lastHighlightedPack === effectivePack &&
       this.lastHighlightedWhitespace === this.showWhitespace &&
       this.lastHighlightedFindSig === findSig &&
+      this.lastHighlightedRectSig === rectSig &&
+      this.lastHighlightedTabWidth === this.tabWidth &&
       this.lastHighlightedText === this.textarea.value
     ) {
       this.setHighlightVisible(true);
@@ -668,29 +999,35 @@ export class EditorView {
   private renderHighlightNow(force = false): void {
     if (this.disposed) return;
     if (this.composing && !this.showWhitespace) return;
-    // IME 変換中は構文トークナイズ・検索一致をスキップし、空白・全角スペース・タブ記号のみ軽量描画する
+    // IME 変換中は構文トークナイズ・検索一致・矩形選択をスキップし、空白記号のみ軽量描画する
     const pack = this.composing ? null : this.pack;
     const matches = this.composing ? [] : this.findMatches;
-    if (!pack && !this.showWhitespace && matches.length === 0) {
+    const rect = this.composing ? null : this.rectSelection;
+    if (!pack && !this.showWhitespace && matches.length === 0 && !rect) {
       this.clearHighlight();
       return;
     }
     const text = this.textarea.value;
     const findSig = this.getFindSignature(matches, this.activeFindIndex);
+    const rectSig = this.getRectSignature(rect);
     if (
       !force &&
       this.lastHighlightedPack === pack &&
       this.lastHighlightedWhitespace === this.showWhitespace &&
       this.lastHighlightedFindSig === findSig &&
+      this.lastHighlightedRectSig === rectSig &&
+      this.lastHighlightedTabWidth === this.tabWidth &&
       this.lastHighlightedText === text
     ) {
       this.setHighlightVisible(true);
       this.syncOverlayScroll();
       return;
     }
+    const rectSpans = rect ? getRectLineSpans(text, rect, this.tabWidth) : [];
     const frag = document.createDocumentFragment();
     const budget = { remaining: MAX_TOKENS };
     const matchState = { index: 0 };
+    const rectState = { index: 0 };
 
     if (pack) {
       const res = tokenize(text, pack);
@@ -711,6 +1048,8 @@ export class EditorView {
               matches,
               this.activeFindIndex,
               matchState,
+              rectSpans,
+              rectState,
               budget,
             )
           ) {
@@ -729,6 +1068,8 @@ export class EditorView {
               matches,
               this.activeFindIndex,
               matchState,
+              rectSpans,
+              rectState,
               budget,
             )
           ) {
@@ -752,12 +1093,29 @@ export class EditorView {
           matches,
           this.activeFindIndex,
           matchState,
+          rectSpans,
+          rectState,
           budget,
         )
       ) {
         this.clearHighlight();
         return;
       }
+    }
+    while (
+      rectState.index < rectSpans.length &&
+      rectSpans[rectState.index].isCaret &&
+      rectSpans[rectState.index].start === text.length
+    ) {
+      if (budget.remaining <= 0) {
+        this.clearHighlight();
+        return;
+      }
+      budget.remaining--;
+      const caret = document.createElement("span");
+      caret.className = "syn-rect-caret";
+      frag.appendChild(caret);
+      rectState.index++;
     }
     // 末尾が改行のとき <pre> のスクロール高さが <textarea> より 1 行短くなるのを補正
     if (text.endsWith("\n")) {
@@ -768,6 +1126,8 @@ export class EditorView {
     this.lastHighlightedPack = pack;
     this.lastHighlightedWhitespace = this.showWhitespace;
     this.lastHighlightedFindSig = findSig;
+    this.lastHighlightedRectSig = rectSig;
+    this.lastHighlightedTabWidth = this.tabWidth;
     this.setHighlightVisible(true);
     this.syncOverlayScroll();
   }
